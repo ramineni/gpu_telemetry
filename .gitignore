@@ -1,0 +1,9 @@
+.DS_Store
+
+# Assignment brief, not part of the submission
+GPU Telemetry Pipeline Message Queue.pdf
+
+# Build and test output
+/bin/
+/coverage/
+*.out

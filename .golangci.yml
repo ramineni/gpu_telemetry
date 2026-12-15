@@ -1,0 +1,17 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - revive
+    - gocritic
+    - bodyclose
+    - errorlint
+    - misspell
+    - unconvert
+formatters:
+  enable:
+    - gofmt
+    - goimports
