@@ -117,7 +117,7 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 ```
 cmd/{streamer,broker,collector,gateway}/   entry points
 proto/mq/v1/                               queue API definition
-internal/mq/{log,broker,client}/           custom queue
+internal/mq/{wal,broker,client}/           custom queue
 internal/{streamer,collector,api,store}/   component logic, DB access, migrations
 internal/{config,observability}/           shared config, logs, metrics
 data/                                      sample CSV
