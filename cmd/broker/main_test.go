@@ -30,7 +30,7 @@ func TestParseConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.GRPCAddr != ":9000" || c.AdminAddr != ":9100" || c.MaxBytes != 1<<30 || c.SegmentBytes != 16<<20 ||
-		c.LeaseTTL != 30*time.Second || c.MaxAttempts != 10 || c.MaxLeased != 50_000 || c.MaxFetchWait != 20*time.Second {
+		c.LeaseTTL != 30*time.Second || c.MaxAttempts != 10 || c.MaxLeased != 50_000 || c.MaxInflight != 64 || c.MaxFetchWait != 20*time.Second {
 		t.Errorf("defaults = %+v", c)
 	}
 }
@@ -65,6 +65,7 @@ func TestParseConfigErrors(t *testing.T) {
 		"bad environment":      {args: ok, env: map[string]string{"MQ_BROKER_LEASE_TTL": "soon"}},
 		"zero attempts":        {args: append([]string{"-max-attempts", "0"}, ok...)},
 		"zero leased":          {args: append([]string{"-max-leased", "0"}, ok...)},
+		"zero in-flight":       {args: append([]string{"-max-inflight-publishes", "0"}, ok...)},
 		"negative lease":       {args: append([]string{"-lease-ttl", "-1s"}, ok...)},
 		"no disk":              {args: append([]string{"-max-bytes", "0"}, ok...)},
 		"dead log too small":   {args: append([]string{"-dead-max-bytes", "1000"}, ok...)},

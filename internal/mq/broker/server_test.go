@@ -91,6 +91,9 @@ func TestServerRoundTrip(t *testing.T) {
 	if err != nil || len(got.Deliveries) != 2 || got.LogId == "" {
 		t.Fatalf("Fetch = %v, %v", got, err)
 	}
+	if got.LeaseTtl.AsDuration() != 30*time.Second {
+		t.Errorf("lease_ttl = %v, want the broker's 30s", got.LeaseTtl.AsDuration())
+	}
 	d := got.Deliveries[1]
 	if d.Offset != 1 || d.Attempt != 1 || d.Message.Id != "b" || string(d.Message.Payload) != "payload-b" {
 		t.Errorf("delivery = %v", d)
@@ -177,6 +180,7 @@ func TestToStatus(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", ErrInvalid), codes.InvalidArgument},
 		{wal.ErrTooLarge, codes.InvalidArgument},
 		{wal.ErrFull, codes.ResourceExhausted},
+		{ErrBusy, codes.ResourceExhausted},
 		{ErrClosed, codes.Unavailable},
 		{wal.ErrClosed, codes.Unavailable},
 		{fmt.Errorf("%w: disk error", wal.ErrFailed), codes.Unavailable},

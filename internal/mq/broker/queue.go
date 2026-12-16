@@ -27,6 +27,9 @@ var (
 	ErrWrongLog = errors.New("broker: log ID does not match")
 	// ErrInvalid means the request breaks a limit or is malformed.
 	ErrInvalid = errors.New("broker: invalid request")
+	// ErrBusy means too many publishes are in flight. The caller should try
+	// another broker or retry shortly.
+	ErrBusy = errors.New("broker: too many publishes in flight")
 )
 
 const (
@@ -57,6 +60,7 @@ type Options struct {
 
 	LeaseTTL         time.Duration // how long a consumer holds a message; default 30 s
 	MaxLeased        int           // messages leased at once; default 50,000
+	MaxInflight      int           // Publish calls handled at once; default 64
 	MaxAttempts      int           // deliveries before dead-lettering; default 10
 	MaxBatchMessages int           // per Publish or Fetch; default 1,000
 	MaxBatchBytes    int           // per Publish or Fetch; default 1 MiB
@@ -75,6 +79,9 @@ func (o *Options) setDefaults() error {
 	if o.MaxLeased == 0 {
 		o.MaxLeased = 50_000
 	}
+	if o.MaxInflight == 0 {
+		o.MaxInflight = 64
+	}
 	if o.MaxAttempts == 0 {
 		o.MaxAttempts = 10
 	}
@@ -90,7 +97,7 @@ func (o *Options) setDefaults() error {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	if o.LeaseTTL < 0 || o.MaxLeased < 0 || o.MaxAttempts < 0 || o.MaxBatchMessages < 0 ||
+	if o.LeaseTTL < 0 || o.MaxLeased < 0 || o.MaxInflight < 0 || o.MaxAttempts < 0 || o.MaxBatchMessages < 0 ||
 		o.MaxBatchBytes < 0 || o.MaxFetchWait < 0 {
 		return errors.New("broker: options must not be negative")
 	}
@@ -119,7 +126,7 @@ type Stats struct {
 	Quarantined int // unreadable messages that are skipped but kept on disk
 
 	Published, Delivered, Redelivered, Acked, Expired uint64
-	DeadLettered, DeadLetterDropped                   uint64
+	DeadLettered, DeadLetterDropped, BusyRejections   uint64
 }
 
 // Queue leases messages from a Log to consumers. It is safe for concurrent use.
@@ -140,9 +147,10 @@ type Queue struct {
 	quarantined map[uint64]struct{} // skipped because they cannot be read
 	changed     chan struct{}       // closed and replaced whenever a Fetch might succeed
 	closing     chan struct{}       // closed by Close
+	slots       chan struct{}       // one token per Publish in flight
 
 	published, delivered, redelivered, acked, expired atomic.Uint64
-	deadLettered, deadDropped                         atomic.Uint64
+	deadLettered, deadDropped, busy                   atomic.Uint64
 }
 
 // New creates a Queue over the logs in opts.
@@ -160,8 +168,12 @@ func New(opts Options) (*Queue, error) {
 		quarantined: make(map[uint64]struct{}),
 		changed:     make(chan struct{}),
 		closing:     make(chan struct{}),
+		slots:       make(chan struct{}, opts.MaxInflight),
 	}, nil
 }
+
+// LeaseTTL is how long a consumer may hold a message before it is redelivered.
+func (q *Queue) LeaseTTL() time.Duration { return q.opts.LeaseTTL }
 
 // LogID identifies the underlying log. Consumers send it back with Ack.
 func (q *Queue) LogID() string { return q.id }
@@ -195,6 +207,15 @@ func (q *Queue) Publish(ctx context.Context, msgs []Message) (uint64, error) {
 	q.mu.Unlock()
 	if closed {
 		return 0, ErrClosed
+	}
+	// Each call holds its messages until the single writer reaches it. Turning
+	// callers away beyond the limit keeps that memory bounded.
+	select {
+	case q.slots <- struct{}{}:
+		defer func() { <-q.slots }()
+	default:
+		q.busy.Add(1)
+		return 0, ErrBusy
 	}
 	records := make([][]byte, len(msgs))
 	for i, m := range msgs {
@@ -532,6 +553,6 @@ func (q *Queue) Stats() Stats {
 	s.Pending = q.log.Stats().Pending
 	s.Published, s.Delivered, s.Redelivered = q.published.Load(), q.delivered.Load(), q.redelivered.Load()
 	s.Acked, s.Expired = q.acked.Load(), q.expired.Load()
-	s.DeadLettered, s.DeadLetterDropped = q.deadLettered.Load(), q.deadDropped.Load()
+	s.DeadLettered, s.DeadLetterDropped, s.BusyRejections = q.deadLettered.Load(), q.deadDropped.Load(), q.busy.Load()
 	return s
 }

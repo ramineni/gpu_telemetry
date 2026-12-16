@@ -41,6 +41,7 @@ func NewCollector(q *Queue, main, dead interface{ Stats() wal.Stats }) *Collecto
 			"expired":      desc("expired_leases_total", "Leases that ended without an acknowledgement."),
 			"dead":         desc("dead_lettered_messages_total", "Messages moved to the dead-letter log after too many attempts."),
 			"dead_dropped": desc("dead_letter_dropped_messages_total", "Messages dropped because the dead-letter log was full."),
+			"busy":         desc("busy_rejections_total", "Publishes turned away because too many were in flight."),
 		},
 	}
 }
@@ -79,4 +80,5 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	counter("expired", s.Expired)
 	counter("dead", s.DeadLettered)
 	counter("dead_dropped", s.DeadLetterDropped)
+	counter("busy", s.BusyRejections)
 }

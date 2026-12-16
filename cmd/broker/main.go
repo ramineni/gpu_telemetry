@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"gputelemetry/internal/mq/broker"
 	"gputelemetry/internal/mq/wal"
@@ -75,7 +76,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(grpc
 
 	q, err := broker.New(broker.Options{
 		Log: mainLog, DeadLetter: deadLog, Logger: logger,
-		LeaseTTL: cfg.LeaseTTL, MaxLeased: cfg.MaxLeased, MaxAttempts: cfg.MaxAttempts, MaxFetchWait: cfg.MaxFetchWait,
+		LeaseTTL: cfg.LeaseTTL, MaxLeased: cfg.MaxLeased, MaxInflight: cfg.MaxInflight, MaxAttempts: cfg.MaxAttempts, MaxFetchWait: cfg.MaxFetchWait,
 	})
 	if err != nil {
 		return err
@@ -114,6 +115,10 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(grpc
 		grpc.ChainUnaryInterceptor(metrics.UnaryInterceptor(logger)),
 		grpc.MaxRecvMsgSize(maxMessageBytes),
 		grpc.MaxSendMsgSize(maxMessageBytes),
+		// Clients ping every 30 s to notice dead connections. The default
+		// policy answers pings more often than every 5 minutes, or on an
+		// idle connection, with "too many pings" and closes the connection.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
 	mqv1.RegisterQueueServiceServer(srv, broker.NewServer(q))
 

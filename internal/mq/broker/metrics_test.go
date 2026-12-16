@@ -44,8 +44,8 @@ mq_broker_redelivered_messages_total 1
 			"mq_broker_pending_messages", "mq_broker_published_messages_total", "mq_broker_redelivered_messages_total"); err != nil {
 			t.Error(err)
 		}
-		if n, err := testutil.GatherAndCount(reg); err != nil || n != 15 {
-			t.Errorf("collector reported %d metrics (%v), want 15", n, err)
+		if n, err := testutil.GatherAndCount(reg); err != nil || n != 16 {
+			t.Errorf("collector reported %d metrics (%v), want 16", n, err)
 		}
 	})
 }

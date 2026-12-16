@@ -596,6 +596,61 @@ func TestPublishValidation(t *testing.T) {
 	})
 }
 
+// holdAppend blocks every Append until release is closed, so a test can keep
+// publishes in flight.
+type holdAppend struct {
+	Log
+	release chan struct{}
+}
+
+func (h holdAppend) Append(ctx context.Context, payloads [][]byte) (uint64, error) {
+	<-h.release
+	return h.Log.Append(ctx, payloads)
+}
+
+func TestPublishLimitTurnsAwayExtraCallers(t *testing.T) {
+	var hold holdAppend
+	run(t, func(o *Options) {
+		// Created inside the bubble, so that goroutines waiting on it count as idle.
+		hold.release = make(chan struct{})
+		hold.Log = o.Log
+		o.Log = hold
+		o.MaxInflight = 2
+	}, func(e *env) {
+		results := make(chan error, 2)
+		for i := range 2 {
+			go func() {
+				_, err := e.q.Publish(context.Background(), []Message{{ID: fmt.Sprint("held", i)}})
+				results <- err
+			}()
+		}
+		synctest.Wait() // both are inside Append now
+
+		if _, err := e.q.Publish(context.Background(), []Message{{ID: "extra"}}); !errors.Is(err, ErrBusy) {
+			t.Fatalf("third publish = %v, want ErrBusy", err)
+		}
+		close(hold.release)
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatalf("held publish failed: %v", err)
+			}
+		}
+		// The slots are free again.
+		e.publish(0, 1)
+		if st := e.q.Stats(); st.BusyRejections != 1 || st.Published != 3 {
+			t.Errorf("stats = %+v, want 1 rejection and 3 published", st)
+		}
+	})
+}
+
+func TestLeaseTTLIsReported(t *testing.T) {
+	run(t, func(o *Options) { o.LeaseTTL = 45 * time.Second }, func(e *env) {
+		if got := e.q.LeaseTTL(); got != 45*time.Second {
+			t.Errorf("LeaseTTL = %v, want 45s", got)
+		}
+	})
+}
+
 func TestFullLogRejectsPublish(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -649,6 +704,9 @@ func TestNewRejectsBadOptions(t *testing.T) {
 	run(t, nil, func(e *env) {
 		if _, err := New(Options{Log: e.log, DeadLetter: e.dead, LeaseTTL: -1}); err == nil {
 			t.Error("negative lease time accepted")
+		}
+		if _, err := New(Options{Log: e.log, DeadLetter: e.dead, MaxInflight: -1}); err == nil {
+			t.Error("negative in-flight limit accepted")
 		}
 	})
 }

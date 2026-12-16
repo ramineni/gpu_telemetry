@@ -13,6 +13,7 @@ service QueueService {
   // flushed to disk. Errors: INVALID_ARGUMENT for an empty or oversized
   // batch, RESOURCE_EXHAUSTED when the broker's disk limit is reached, and
   // UNAVAILABLE when the broker is shutting down or its disk has failed.
+  // RESOURCE_EXHAUSTED also means the broker has too many publishes in flight.
   rpc Publish(PublishRequest) returns (PublishResponse);
 
   // Fetch leases up to max_messages to the caller. If none is available it
@@ -61,6 +62,9 @@ message FetchResponse {
   // Identifies the broker's log. Send it back with every Ack.
   string log_id = 1;
   repeated Delivery deliveries = 2;
+  // How long the caller holds these messages. After this the broker may hand
+  // them to someone else, so the caller should finish before then.
+  google.protobuf.Duration lease_ttl = 3;
 }
 
 message AckRequest {

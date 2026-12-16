@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"gputelemetry/internal/mq/wal"
 	mqv1 "gputelemetry/proto/mq/v1"
@@ -41,7 +42,11 @@ func (s *Server) Fetch(ctx context.Context, req *mqv1.FetchRequest) (*mqv1.Fetch
 	if err != nil {
 		return nil, s.toStatus(err)
 	}
-	resp := &mqv1.FetchResponse{LogId: s.q.LogID(), Deliveries: make([]*mqv1.Delivery, len(ds))}
+	resp := &mqv1.FetchResponse{
+		LogId:      s.q.LogID(),
+		LeaseTtl:   durationpb.New(s.q.LeaseTTL()),
+		Deliveries: make([]*mqv1.Delivery, len(ds)),
+	}
 	for i, d := range ds {
 		resp.Deliveries[i] = &mqv1.Delivery{
 			Offset:  d.Offset,
@@ -69,6 +74,8 @@ func (s *Server) toStatus(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, wal.ErrFull):
 		return status.Error(codes.ResourceExhausted, "broker disk limit reached")
+	case errors.Is(err, ErrBusy):
+		return status.Error(codes.ResourceExhausted, "broker is busy")
 	case errors.Is(err, ErrClosed), errors.Is(err, wal.ErrClosed), errors.Is(err, wal.ErrFailed):
 		return status.Error(codes.Unavailable, "broker is shutting down or unavailable")
 	case errors.Is(err, ErrWrongLog):

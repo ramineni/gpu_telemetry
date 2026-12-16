@@ -75,9 +75,12 @@ The tests use Go's `testing/synctest` fake clock, so a 30-second lease expires i
 | 23 | "yes" (to committing milestone 2 and starting milestone 3) | The protobuf API, code generation setup, gRPC server, metrics, health endpoints, the `broker` binary and their tests |
 | 24 | "first write a details in readme for producer and consumer with implementation details" | `internal/mq/client/README.md`: design of the Producer and Consumer, with diagrams, defaults, planned tests and open questions, before any client code |
 | 25 | "how is it ensured broker is not overloaded and load distributed evenly" and then "yes" | Explanation, and a new README section on load distribution and overload protection. It exposed a gap: the broker had no limit on concurrent publishes, so a third broker change was added to the plan |
+| 26 | "yes" (approving the client design and starting milestone 4) | The three broker changes: lease length in `FetchResponse`, an in-flight publish limit and a keepalive policy |
 
 **Where the AI fell short**
 - The pinned `buf` release needs a pre-release of the protobuf library, which conflicted with the stable version the generated code should use. The AI split the tools into separate modules (`tools/buf`, `tools/gen`) so each keeps its own version.
 - Adding Prometheus left the module checksums incomplete, so the first build failed until `go mod tidy` ran.
 - As before, the AI checked its tests by breaking the code on purpose. Removing the call that wakes waiting fetches on shutdown made the shutdown test fail, as intended.
 - Not covered by tests: `main()` itself and the path where the log disk fails and the broker exits.
+- The in-flight limit test first hung forever. A channel created outside the fake-time bubble is not seen as idle by Go, so the bubble never settled. The AI found it from the goroutine dump and moved the channel inside.
+- The keepalive claim was checked with a throwaway test that holds an idle connection for 35 seconds. With the policy the connection stayed up. With it removed, the connection dropped at about 30 seconds. The test was then deleted, since it is too slow for the regular suite.

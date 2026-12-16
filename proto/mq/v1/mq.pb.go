@@ -284,8 +284,11 @@ func (x *FetchRequest) GetMaxWait() *durationpb.Duration {
 type FetchResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Identifies the broker's log. Send it back with every Ack.
-	LogId         string      `protobuf:"bytes,1,opt,name=log_id,json=logId,proto3" json:"log_id,omitempty"`
-	Deliveries    []*Delivery `protobuf:"bytes,2,rep,name=deliveries,proto3" json:"deliveries,omitempty"`
+	LogId      string      `protobuf:"bytes,1,opt,name=log_id,json=logId,proto3" json:"log_id,omitempty"`
+	Deliveries []*Delivery `protobuf:"bytes,2,rep,name=deliveries,proto3" json:"deliveries,omitempty"`
+	// How long the caller holds these messages. After this the broker may hand
+	// them to someone else, so the caller should finish before then.
+	LeaseTtl      *durationpb.Duration `protobuf:"bytes,3,opt,name=lease_ttl,json=leaseTtl,proto3" json:"lease_ttl,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -330,6 +333,13 @@ func (x *FetchResponse) GetLogId() string {
 func (x *FetchResponse) GetDeliveries() []*Delivery {
 	if x != nil {
 		return x.Deliveries
+	}
+	return nil
+}
+
+func (x *FetchResponse) GetLeaseTtl() *durationpb.Duration {
+	if x != nil {
+		return x.LeaseTtl
 	}
 	return nil
 }
@@ -449,12 +459,13 @@ const file_mq_v1_mq_proto_rawDesc = "" +
 	"\ffirst_offset\x18\x01 \x01(\x04R\vfirstOffset\"g\n" +
 	"\fFetchRequest\x12!\n" +
 	"\fmax_messages\x18\x01 \x01(\rR\vmaxMessages\x124\n" +
-	"\bmax_wait\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\amaxWait\"W\n" +
+	"\bmax_wait\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\amaxWait\"\x8f\x01\n" +
 	"\rFetchResponse\x12\x15\n" +
 	"\x06log_id\x18\x01 \x01(\tR\x05logId\x12/\n" +
 	"\n" +
 	"deliveries\x18\x02 \x03(\v2\x0f.mq.v1.DeliveryR\n" +
-	"deliveries\"=\n" +
+	"deliveries\x126\n" +
+	"\tlease_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\bleaseTtl\"=\n" +
 	"\n" +
 	"AckRequest\x12\x15\n" +
 	"\x06log_id\x18\x01 \x01(\tR\x05logId\x12\x18\n" +
@@ -495,17 +506,18 @@ var file_mq_v1_mq_proto_depIdxs = []int32{
 	0, // 1: mq.v1.PublishRequest.messages:type_name -> mq.v1.Message
 	8, // 2: mq.v1.FetchRequest.max_wait:type_name -> google.protobuf.Duration
 	1, // 3: mq.v1.FetchResponse.deliveries:type_name -> mq.v1.Delivery
-	2, // 4: mq.v1.QueueService.Publish:input_type -> mq.v1.PublishRequest
-	4, // 5: mq.v1.QueueService.Fetch:input_type -> mq.v1.FetchRequest
-	6, // 6: mq.v1.QueueService.Ack:input_type -> mq.v1.AckRequest
-	3, // 7: mq.v1.QueueService.Publish:output_type -> mq.v1.PublishResponse
-	5, // 8: mq.v1.QueueService.Fetch:output_type -> mq.v1.FetchResponse
-	7, // 9: mq.v1.QueueService.Ack:output_type -> mq.v1.AckResponse
-	7, // [7:10] is the sub-list for method output_type
-	4, // [4:7] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	8, // 4: mq.v1.FetchResponse.lease_ttl:type_name -> google.protobuf.Duration
+	2, // 5: mq.v1.QueueService.Publish:input_type -> mq.v1.PublishRequest
+	4, // 6: mq.v1.QueueService.Fetch:input_type -> mq.v1.FetchRequest
+	6, // 7: mq.v1.QueueService.Ack:input_type -> mq.v1.AckRequest
+	3, // 8: mq.v1.QueueService.Publish:output_type -> mq.v1.PublishResponse
+	5, // 9: mq.v1.QueueService.Fetch:output_type -> mq.v1.FetchResponse
+	7, // 10: mq.v1.QueueService.Ack:output_type -> mq.v1.AckResponse
+	8, // [8:11] is the sub-list for method output_type
+	5, // [5:8] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_mq_v1_mq_proto_init() }

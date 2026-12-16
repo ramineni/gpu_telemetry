@@ -35,6 +35,7 @@ type QueueServiceClient interface {
 	// flushed to disk. Errors: INVALID_ARGUMENT for an empty or oversized
 	// batch, RESOURCE_EXHAUSTED when the broker's disk limit is reached, and
 	// UNAVAILABLE when the broker is shutting down or its disk has failed.
+	// RESOURCE_EXHAUSTED also means the broker has too many publishes in flight.
 	Publish(ctx context.Context, in *PublishRequest, opts ...grpc.CallOption) (*PublishResponse, error)
 	// Fetch leases up to max_messages to the caller. If none is available it
 	// waits up to max_wait and then returns an empty response, which is not an
@@ -95,6 +96,7 @@ type QueueServiceServer interface {
 	// flushed to disk. Errors: INVALID_ARGUMENT for an empty or oversized
 	// batch, RESOURCE_EXHAUSTED when the broker's disk limit is reached, and
 	// UNAVAILABLE when the broker is shutting down or its disk has failed.
+	// RESOURCE_EXHAUSTED also means the broker has too many publishes in flight.
 	Publish(context.Context, *PublishRequest) (*PublishResponse, error)
 	// Fetch leases up to max_messages to the caller. If none is available it
 	// waits up to max_wait and then returns an empty response, which is not an
