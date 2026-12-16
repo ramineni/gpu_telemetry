@@ -1,0 +1,537 @@
+// Package broker turns the disk log into a queue: it leases messages to
+// consumers, redelivers them when a lease expires, and sets aside messages
+// that keep failing.
+//
+// The queue tracks offsets only. Payloads stay on disk and are read when a
+// message is handed out. All lease state lives in memory, so after a restart
+// every unacknowledged message is ready again.
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gputelemetry/internal/mq/wal"
+)
+
+var (
+	// ErrClosed means the queue has been closed.
+	ErrClosed = errors.New("broker: closed")
+	// ErrWrongLog means an Ack was meant for a different log, for example one
+	// the broker had before its disk was replaced.
+	ErrWrongLog = errors.New("broker: log ID does not match")
+	// ErrInvalid means the request breaks a limit or is malformed.
+	ErrInvalid = errors.New("broker: invalid request")
+)
+
+const (
+	defaultFetch = 100
+	maxIDLen     = 256
+)
+
+// Log is the storage the queue needs. *wal.Log implements it.
+type Log interface {
+	ID() string
+	Append(ctx context.Context, payloads [][]byte) (uint64, error)
+	Read(offset uint64) ([]byte, error)
+	Size(offset uint64) (int, bool)
+	NextPending(from uint64) (uint64, bool)
+	Ack(offsets []uint64) int
+	Stats() wal.Stats
+}
+
+// DeadLetterLog stores messages that were given up on. *wal.Log implements it.
+type DeadLetterLog interface {
+	Append(ctx context.Context, payloads [][]byte) (uint64, error)
+}
+
+// Options configures a Queue. Zero values take the defaults noted below.
+type Options struct {
+	Log        Log           // required
+	DeadLetter DeadLetterLog // required
+
+	LeaseTTL         time.Duration // how long a consumer holds a message; default 30 s
+	MaxLeased        int           // messages leased at once; default 50,000
+	MaxAttempts      int           // deliveries before dead-lettering; default 10
+	MaxBatchMessages int           // per Publish or Fetch; default 1,000
+	MaxBatchBytes    int           // per Publish or Fetch; default 1 MiB
+	MaxFetchWait     time.Duration // longest a Fetch may wait; default 20 s
+
+	Logger *slog.Logger // default slog.Default()
+}
+
+func (o *Options) setDefaults() error {
+	if o.Log == nil || o.DeadLetter == nil {
+		return errors.New("broker: Log and DeadLetter are required")
+	}
+	if o.LeaseTTL == 0 {
+		o.LeaseTTL = 30 * time.Second
+	}
+	if o.MaxLeased == 0 {
+		o.MaxLeased = 50_000
+	}
+	if o.MaxAttempts == 0 {
+		o.MaxAttempts = 10
+	}
+	if o.MaxBatchMessages == 0 {
+		o.MaxBatchMessages = 1000
+	}
+	if o.MaxBatchBytes == 0 {
+		o.MaxBatchBytes = 1 << 20
+	}
+	if o.MaxFetchWait == 0 {
+		o.MaxFetchWait = 20 * time.Second
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	if o.LeaseTTL < 0 || o.MaxLeased < 0 || o.MaxAttempts < 0 || o.MaxBatchMessages < 0 ||
+		o.MaxBatchBytes < 0 || o.MaxFetchWait < 0 {
+		return errors.New("broker: options must not be negative")
+	}
+	return nil
+}
+
+// entry is what the queue remembers about a message that has been handed out
+// and not yet acknowledged. The state map finds it by offset, and the expiries
+// list points at it, in the order its lease will end.
+//
+// An entry that is acknowledged or set aside while leased is removed from the
+// map at once, but stays in the expiries list until it reaches the front. Its
+// leased flag is cleared so that it is then discarded instead of expiring.
+type entry struct {
+	offset   uint64
+	attempts uint32    // times it has been leased
+	leased   bool      // false while it waits for redelivery, and once removed
+	deadline time.Time // when the current lease expires
+}
+
+// Stats is a snapshot of the queue's counters.
+type Stats struct {
+	Pending     int // stored and not acknowledged, including those below
+	Leased      int // currently held by a consumer
+	Redelivery  int // expired and waiting to be handed out again
+	Quarantined int // unreadable messages that are skipped but kept on disk
+
+	Published, Delivered, Redelivered, Acked, Expired uint64
+	DeadLettered, DeadLetterDropped                   uint64
+}
+
+// Queue leases messages from a Log to consumers. It is safe for concurrent use.
+type Queue struct {
+	opts Options
+	log  Log
+	dead DeadLetterLog
+	id   string
+	lg   *slog.Logger
+
+	mu          sync.Mutex
+	closed      bool
+	cursor      uint64              // offsets below it have been handed out at least once
+	state       map[uint64]*entry   // messages handed out and not acknowledged
+	nLeased     int                 // entries with leased set
+	expiries    []*entry            // leased entries, oldest lease first
+	redeliver   []uint64            // expired messages, oldest first
+	quarantined map[uint64]struct{} // skipped because they cannot be read
+	changed     chan struct{}       // closed and replaced whenever a Fetch might succeed
+	closing     chan struct{}       // closed by Close
+
+	published, delivered, redelivered, acked, expired atomic.Uint64
+	deadLettered, deadDropped                         atomic.Uint64
+}
+
+// New creates a Queue over the logs in opts.
+func New(opts Options) (*Queue, error) {
+	if err := opts.setDefaults(); err != nil {
+		return nil, err
+	}
+	return &Queue{
+		opts:        opts,
+		log:         opts.Log,
+		dead:        opts.DeadLetter,
+		id:          opts.Log.ID(),
+		lg:          opts.Logger,
+		state:       make(map[uint64]*entry),
+		quarantined: make(map[uint64]struct{}),
+		changed:     make(chan struct{}),
+		closing:     make(chan struct{}),
+	}, nil
+}
+
+// LogID identifies the underlying log. Consumers send it back with Ack.
+func (q *Queue) LogID() string { return q.id }
+
+// Close wakes every waiting Fetch with ErrClosed and rejects further requests.
+// It does not close the logs; the caller owns them.
+func (q *Queue) Close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.closed {
+		q.closed = true
+		close(q.closing)
+	}
+}
+
+// notifyLocked wakes every waiting Fetch so it can look again.
+func (q *Queue) notifyLocked() {
+	close(q.changed)
+	q.changed = make(chan struct{})
+}
+
+// Publish stores msgs durably and returns the offset of the first one. After
+// an error other than wal.ErrFull the messages may or may not be stored, so a
+// retry can create duplicates. Consumers must tolerate that.
+func (q *Queue) Publish(ctx context.Context, msgs []Message) (uint64, error) {
+	if err := q.validate(msgs); err != nil {
+		return 0, err
+	}
+	q.mu.Lock()
+	closed := q.closed
+	q.mu.Unlock()
+	if closed {
+		return 0, ErrClosed
+	}
+	records := make([][]byte, len(msgs))
+	for i, m := range msgs {
+		records[i] = encodeRecord(m)
+	}
+	first, err := q.log.Append(ctx, records)
+	if err != nil {
+		return 0, err
+	}
+	q.published.Add(uint64(len(msgs)))
+	q.mu.Lock()
+	q.notifyLocked()
+	q.mu.Unlock()
+	return first, nil
+}
+
+func (q *Queue) validate(msgs []Message) error {
+	if len(msgs) == 0 {
+		return fmt.Errorf("%w: empty batch", ErrInvalid)
+	}
+	if len(msgs) > q.opts.MaxBatchMessages {
+		return fmt.Errorf("%w: %d messages, limit is %d", ErrInvalid, len(msgs), q.opts.MaxBatchMessages)
+	}
+	size := 0
+	for _, m := range msgs {
+		if m.ID == "" || len(m.ID) > maxIDLen {
+			return fmt.Errorf("%w: message ID must be 1 to %d bytes", ErrInvalid, maxIDLen)
+		}
+		size += len(m.ID) + len(m.Payload)
+	}
+	if size > q.opts.MaxBatchBytes {
+		return fmt.Errorf("%w: %d bytes, limit is %d", ErrInvalid, size, q.opts.MaxBatchBytes)
+	}
+	return nil
+}
+
+// Fetch leases up to n messages to the caller. Messages whose lease expired
+// come first, then new ones. If none is available it waits up to wait for a
+// publish, an acknowledgement or a lease expiry, and then returns no messages.
+// An empty result is not an error; the caller should simply ask again.
+//
+// The caller must Ack what it has finished with before the lease expires.
+// Anything else becomes available to other callers.
+func (q *Queue) Fetch(ctx context.Context, n int, wait time.Duration) ([]Delivery, error) {
+	if n <= 0 {
+		n = defaultFetch
+	}
+	n = min(n, q.opts.MaxBatchMessages)
+	wait = min(max(wait, 0), q.opts.MaxFetchWait)
+
+	var timeout <-chan time.Time
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		timeout = t.C
+	}
+	for {
+		picked, wake, next, dead, err := q.reserve(n)
+		if err != nil {
+			return nil, err
+		}
+		q.deadLetter(dead)
+		if len(picked) > 0 {
+			ds, err := q.load(picked)
+			if err != nil || len(ds) > 0 {
+				return ds, err
+			}
+			continue // every message was acknowledged while we read it
+		}
+		if timeout == nil {
+			return nil, nil
+		}
+		var expiryC <-chan time.Time
+		if !next.IsZero() {
+			t := time.NewTimer(time.Until(next))
+			defer t.Stop()
+			expiryC = t.C
+		}
+		select {
+		case <-wake:
+		case <-expiryC:
+		case <-timeout:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-q.closing:
+			return nil, ErrClosed
+		}
+	}
+}
+
+type pick struct {
+	offset  uint64
+	attempt uint32
+}
+
+// reserve expires old leases and leases up to n messages, all under the lock.
+// Choosing a message and recording its lease happen together, which is what
+// stops two consumers from receiving the same message.
+//
+// It also returns a channel that closes when something changes, the time the
+// oldest lease expires (zero if none), and messages that used up their attempts.
+func (q *Queue) reserve(n int) (picked []pick, wake <-chan struct{}, next time.Time, dead []uint64, err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return nil, nil, time.Time{}, nil, ErrClosed
+	}
+	now := time.Now()
+	dead = q.expireLocked(now)
+	deadline := now.Add(q.opts.LeaseTTL)
+
+	bytes := 0
+	for len(picked) < n && q.nLeased < q.opts.MaxLeased {
+		off, again, ok := q.peekLocked()
+		if !ok {
+			break
+		}
+		size, ok := q.log.Size(off)
+		if !ok { // acknowledged or gone: nothing to hand out
+			q.skipLocked(off, again)
+			continue
+		}
+		if len(picked) > 0 && bytes+size > q.opts.MaxBatchBytes {
+			break
+		}
+		q.skipLocked(off, again) // takes it off its waiting list
+		e := q.state[off]
+		if e == nil {
+			e = &entry{offset: off}
+			q.state[off] = e
+		}
+		e.attempts++
+		e.leased, e.deadline = true, deadline
+		q.nLeased++
+		// Every lease lasts the same time, so appending keeps the list in order.
+		q.expiries = append(q.expiries, e)
+		picked = append(picked, pick{off, e.attempts})
+		bytes += size
+	}
+	if len(q.expiries) > 0 {
+		next = q.expiries[0].deadline
+	}
+	return picked, q.changed, next, dead, nil
+}
+
+// peekLocked returns the next message to hand out. Messages waiting for
+// redelivery come first. It reports whether the message is a redelivery.
+func (q *Queue) peekLocked() (offset uint64, redelivery, ok bool) {
+	for len(q.redeliver) > 0 {
+		off := q.redeliver[0]
+		if q.state[off] != nil {
+			return off, true, true
+		}
+		q.redeliver = q.redeliver[1:] // acknowledged while waiting
+	}
+	offset, ok = q.log.NextPending(q.cursor)
+	return offset, false, ok
+}
+
+// skipLocked moves past the message peekLocked returned.
+func (q *Queue) skipLocked(off uint64, redelivery bool) {
+	if redelivery {
+		q.redeliver = q.redeliver[1:]
+		return
+	}
+	q.cursor = off + 1
+}
+
+// expireLocked ends every lease whose time has passed. Messages with attempts
+// left join the redelivery list. The rest are returned for dead-lettering.
+//
+// An entry that was acknowledged or set aside while leased stays in the list
+// with leased cleared, and is discarded here when it reaches the front.
+func (q *Queue) expireLocked(now time.Time) (dead []uint64) {
+	for len(q.expiries) > 0 {
+		e := q.expiries[0]
+		if e.leased && e.deadline.After(now) {
+			break
+		}
+		q.expiries = q.expiries[1:]
+		if !e.leased {
+			continue
+		}
+		e.leased = false
+		q.nLeased--
+		q.expired.Add(1)
+		if int(e.attempts) >= q.opts.MaxAttempts {
+			delete(q.state, e.offset)
+			dead = append(dead, e.offset)
+		} else {
+			q.redeliver = append(q.redeliver, e.offset)
+		}
+	}
+	return dead
+}
+
+// forgetLocked removes everything the queue remembers about a message.
+func (q *Queue) forgetLocked(off uint64) {
+	if e := q.state[off]; e != nil {
+		if e.leased {
+			e.leased = false
+			q.nLeased--
+		}
+		delete(q.state, off)
+	}
+}
+
+// load reads the leased messages from disk. It runs without the lock, so a
+// message may have been acknowledged meanwhile; those are left out.
+func (q *Queue) load(picked []pick) ([]Delivery, error) {
+	ds := make([]Delivery, 0, len(picked))
+	for _, p := range picked {
+		rec, err := q.log.Read(p.offset)
+		switch {
+		case errors.Is(err, wal.ErrNotFound):
+			continue
+		case errors.Is(err, wal.ErrCorrupt):
+			q.quarantine(p.offset, "message is damaged on disk", err)
+			continue
+		case err != nil:
+			// The leases stay and expire normally, so nothing is lost.
+			return nil, fmt.Errorf("broker: read message %d: %w", p.offset, err)
+		}
+		m, err := decodeRecord(rec)
+		if err != nil {
+			q.quarantine(p.offset, "message has an invalid format", err)
+			continue
+		}
+		ds = append(ds, Delivery{Offset: p.offset, Message: m, Attempt: p.attempt})
+	}
+
+	q.mu.Lock()
+	out := ds[:0]
+	for _, d := range ds {
+		if e := q.state[d.Offset]; e != nil && e.leased && e.attempts == d.Attempt {
+			out = append(out, d)
+		}
+	}
+	q.mu.Unlock()
+	for _, d := range out {
+		q.delivered.Add(1)
+		if d.Attempt > 1 {
+			q.redelivered.Add(1)
+		}
+	}
+	return out, nil
+}
+
+// quarantine stops a message that cannot be read from being handed out. It
+// stays on disk, so its segment is kept until an operator deals with it.
+func (q *Queue) quarantine(off uint64, why string, err error) {
+	q.lg.Error("skipping unreadable message; it stays on disk", "offset", off, "reason", why, "error", err)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.forgetLocked(off)
+	q.quarantined[off] = struct{}{}
+}
+
+// deadLetter moves messages that used up their attempts to the dead-letter
+// log, then acknowledges them in the main log. They are stored first, so a
+// crash in between leaves a message in both logs, never in neither.
+func (q *Queue) deadLetter(offsets []uint64) {
+	for _, off := range offsets {
+		if _, ok := q.log.Size(off); !ok {
+			continue // acknowledged in the meantime
+		}
+		rec, err := q.log.Read(off)
+		if errors.Is(err, wal.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			q.quarantine(off, "cannot read message to dead-letter it", err)
+			continue
+		}
+		_, err = q.dead.Append(context.Background(), [][]byte{rec})
+		switch {
+		case err == nil:
+			q.deadLettered.Add(1)
+			q.lg.Warn("message gave up after too many attempts; moved to the dead-letter log",
+				"offset", off, "attempts", q.opts.MaxAttempts)
+		case errors.Is(err, wal.ErrFull):
+			// Blocking the main queue would be worse than losing this message.
+			q.deadDropped.Add(1)
+			q.lg.Error("dead-letter log is full; dropping message", "offset", off)
+		default:
+			q.quarantine(off, "cannot write to the dead-letter log", err)
+			continue
+		}
+		q.mu.Lock()
+		q.log.Ack([]uint64{off})
+		q.notifyLocked()
+		q.mu.Unlock()
+	}
+}
+
+// Ack marks messages as done and returns how many were newly acknowledged. It
+// is accepted even if the lease has expired, because the work was finished.
+// Offsets that are unknown or already done are ignored.
+//
+// logID must be the value of LogID, so that an Ack meant for a log that has
+// since been replaced is refused instead of removing the wrong message.
+func (q *Queue) Ack(logID string, offsets []uint64) (int, error) {
+	if logID != q.id {
+		return 0, ErrWrongLog
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return 0, ErrClosed
+	}
+	for _, off := range offsets {
+		q.forgetLocked(off)
+		delete(q.quarantined, off)
+	}
+	n := q.log.Ack(offsets)
+	if n > 0 {
+		q.acked.Add(uint64(n))
+		q.notifyLocked() // room under the lease cap may have opened up
+	}
+	return n, nil
+}
+
+// Stats returns a snapshot. Leases are only ended when a Fetch runs, so
+// Leased can be briefly higher than the truth while no one is fetching.
+func (q *Queue) Stats() Stats {
+	q.mu.Lock()
+	s := Stats{Leased: q.nLeased, Quarantined: len(q.quarantined)}
+	for _, off := range q.redeliver {
+		if q.state[off] != nil {
+			s.Redelivery++
+		}
+	}
+	q.mu.Unlock()
+	s.Pending = q.log.Stats().Pending
+	s.Published, s.Delivered, s.Redelivered = q.published.Load(), q.delivered.Load(), q.redelivered.Load()
+	s.Acked, s.Expired = q.acked.Load(), q.expired.Load()
+	s.DeadLettered, s.DeadLetterDropped = q.deadLettered.Load(), q.deadDropped.Load()
+	return s
+}

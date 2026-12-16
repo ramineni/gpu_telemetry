@@ -52,3 +52,18 @@ The tests were also written by the AI. They cover a crash at every byte of the l
 **Where the AI fell short**
 - The first version read the segment list without its lock while acknowledgements could be deleting from it. The AI found this data race by rereading its own code, before any test ran.
 - The first tests never searched for pending messages beyond the first 64 in a segment. The coverage report showed the gap, and a test was added.
+
+## 4. Message queue: leasing (`internal/mq/broker`)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 21 | "yes" (to starting milestone 2) | `queue.go`, `record.go` and `queue_test.go` |
+| 22 | "cant we combine these 2 ? deadline gives when the lease expires as well" | Merged the separate expiry record into the per-message entry. The expiry list now holds pointers to entries |
+
+The tests use Go's `testing/synctest` fake clock, so a 30-second lease expires instantly and no test sleeps.
+
+**Where the AI fell short**
+- The first command removed the placeholder file in `internal/mq/broker`, which deleted the now-empty folder, so writing the source files failed. The AI recreated the folder and wrote them again.
+- Two of the first tests were wrong, not the code: one published 2,000 messages past the 1,000-message batch limit, and one waited for a lease that outlasted the 20-second fetch-wait cap.
+- Coverage alone was not trusted. The AI broke the code in three places on purpose (no recheck after reading, no attempt limit, a reset cursor), and confirmed the tests failed each time.
+- Prompt 22's refactor exposed a gap: a deliberate bug (an acknowledged lease keeping its leased flag) passed every test. The AI added a test for it and confirmed it now fails.
