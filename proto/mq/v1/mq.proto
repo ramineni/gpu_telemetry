@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package mq.v1;
+
+import "google/protobuf/duration.proto";
+
+option go_package = "gputelemetry/proto/mq/v1;mqv1";
+
+// QueueService is the broker's API. Delivery is at-least-once: a message is
+// redelivered until it is acknowledged, so consumers must tolerate repeats.
+service QueueService {
+  // Publish durably stores a batch. It returns only after the batch is
+  // flushed to disk. Errors: INVALID_ARGUMENT for an empty or oversized
+  // batch, RESOURCE_EXHAUSTED when the broker's disk limit is reached, and
+  // UNAVAILABLE when the broker is shutting down or its disk has failed.
+  rpc Publish(PublishRequest) returns (PublishResponse);
+
+  // Fetch leases up to max_messages to the caller. If none is available it
+  // waits up to max_wait and then returns an empty response, which is not an
+  // error.
+  rpc Fetch(FetchRequest) returns (FetchResponse);
+
+  // Ack marks messages as done. It is accepted even after the lease has
+  // expired. FAILED_PRECONDITION means log_id belongs to a different log, and
+  // the acknowledgement must be dropped.
+  rpc Ack(AckRequest) returns (AckResponse);
+}
+
+message Message {
+  // Identifies the message so consumers can discard repeats. 1 to 256 bytes.
+  string id = 1;
+  // Opaque to the broker.
+  bytes payload = 2;
+}
+
+message Delivery {
+  // Position in the broker's log. Pass it back in AckRequest.
+  uint64 offset = 1;
+  Message message = 2;
+  // 1 for the first delivery, 2 for the first redelivery, and so on.
+  uint32 attempt = 3;
+}
+
+message PublishRequest {
+  repeated Message messages = 1;
+}
+
+message PublishResponse {
+  // Offset of the first message in the batch.
+  uint64 first_offset = 1;
+}
+
+message FetchRequest {
+  // Zero means the broker's default.
+  uint32 max_messages = 1;
+  // Zero means do not wait. The broker caps this at its own limit.
+  google.protobuf.Duration max_wait = 2;
+}
+
+message FetchResponse {
+  // Identifies the broker's log. Send it back with every Ack.
+  string log_id = 1;
+  repeated Delivery deliveries = 2;
+}
+
+message AckRequest {
+  string log_id = 1;
+  repeated uint64 offsets = 2;
+}
+
+message AckResponse {
+  // How many messages were newly acknowledged.
+  uint32 acked = 1;
+}

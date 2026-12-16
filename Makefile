@@ -5,10 +5,12 @@ COMMIT   ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 LDFLAGS  := -s -w -X $(MODULE)/internal/version.Version=$(VERSION) -X $(MODULE)/internal/version.Commit=$(COMMIT)
 BIN_DIR  := bin
 COVER_DIR := coverage
+# Generated code under proto/ is left out of coverage.
+COVER_PKGS = $(shell go list ./... | grep -v /proto/)
 CMDS     := $(notdir $(patsubst %/,%,$(dir $(wildcard cmd/*/main.go))))
 
 .DEFAULT_GOAL := help
-.PHONY: help build fmt vet lint test coverage coverage-html tidy clean
+.PHONY: help build fmt vet lint test coverage coverage-html tidy clean proto proto-lint
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -31,7 +33,7 @@ test: ## Run unit tests with the race detector
 
 coverage: ## Run tests and print per-function and total coverage
 	@mkdir -p $(COVER_DIR)
-	go test -race -count=1 -covermode=atomic -coverprofile=$(COVER_DIR)/coverage.out ./...
+	go test -race -count=1 -covermode=atomic -coverprofile=$(COVER_DIR)/coverage.out $(COVER_PKGS)
 	go tool cover -func=$(COVER_DIR)/coverage.out | tail -n 1
 
 coverage-html: coverage ## Write an HTML coverage report to coverage/coverage.html
@@ -43,4 +45,10 @@ tidy: ## Tidy go.mod
 clean: ## Remove build and coverage output
 	rm -rf $(BIN_DIR) $(COVER_DIR)
 
-# Added in later steps: proto, openapi, bench, docker-build, helm-lint, kind-up, deploy.
+BUF := go tool -modfile=tools/buf/go.mod buf
+
+proto: ## Regenerate Go code from proto/ (tools are pinned in tools/, no protoc needed)
+	$(BUF) lint
+	$(BUF) generate
+
+# Added in later steps: openapi, bench, docker-build, helm-lint, kind-up, deploy.

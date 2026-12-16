@@ -67,3 +67,17 @@ The tests use Go's `testing/synctest` fake clock, so a 30-second lease expires i
 - Two of the first tests were wrong, not the code: one published 2,000 messages past the 1,000-message batch limit, and one waited for a lease that outlasted the 20-second fetch-wait cap.
 - Coverage alone was not trusted. The AI broke the code in three places on purpose (no recheck after reading, no attempt limit, a reset cursor), and confirmed the tests failed each time.
 - Prompt 22's refactor exposed a gap: a deliberate bug (an acknowledged lease keeping its leased flag) passed every test. The AI added a test for it and confirmed it now fails.
+
+## 5. Message queue: API, server and broker binary
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 23 | "yes" (to committing milestone 2 and starting milestone 3) | The protobuf API, code generation setup, gRPC server, metrics, health endpoints, the `broker` binary and their tests |
+| 24 | "first write a details in readme for producer and consumer with implementation details" | `internal/mq/client/README.md`: design of the Producer and Consumer, with diagrams, defaults, planned tests and open questions, before any client code |
+| 25 | "how is it ensured broker is not overloaded and load distributed evenly" and then "yes" | Explanation, and a new README section on load distribution and overload protection. It exposed a gap: the broker had no limit on concurrent publishes, so a third broker change was added to the plan |
+
+**Where the AI fell short**
+- The pinned `buf` release needs a pre-release of the protobuf library, which conflicted with the stable version the generated code should use. The AI split the tools into separate modules (`tools/buf`, `tools/gen`) so each keeps its own version.
+- Adding Prometheus left the module checksums incomplete, so the first build failed until `go mod tidy` ran.
+- As before, the AI checked its tests by breaking the code on purpose. Removing the call that wakes waiting fetches on shutdown made the shutdown test fail, as intended.
+- Not covered by tests: `main()` itself and the path where the log disk fails and the broker exits.
