@@ -148,7 +148,7 @@ At the default streaming rate (about 247 messages/s, 110 KB/s), three brokers ca
 
 ## Build order
 
-Each milestone includes its tests, an `AI_USAGE.md` entry and **one local commit**. Nothing is pushed.
+Each milestone includes its tests and an `AI_USAGE.md` entry. It is reviewed, then committed locally, before the next one starts.
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -158,8 +158,6 @@ Each milestone includes its tests, an `AI_USAGE.md` entry and **one local commit
 | 3 | Protobuf, gRPC server, `cmd/broker` | The binary starts, serves and shuts down cleanly |
 | 4 | `client` | Failover and redelivery tests pass |
 | 5 | Crash test and benchmark | Results are recorded in `docs/message-queue.md` |
-
-I'll stop for your review after milestone 2, when the core logic is complete, and again at the end.
 
 ## Verification
 

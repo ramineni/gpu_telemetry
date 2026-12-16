@@ -1,0 +1,621 @@
+// Package wal implements the broker's durable, segmented message log.
+//
+// Records get consecutive offsets. Append returns only once its records are
+// flushed to disk, and concurrent appends share one flush. Records can be
+// acknowledged in any order, and a full segment is deleted once every record
+// in it has been acknowledged.
+//
+// Acknowledgements are checkpointed periodically rather than flushed one by
+// one. A crash can therefore make an acknowledged record pending again, but
+// never the reverse.
+package wal
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+var (
+	// ErrFull means the log is at its disk limit. Acknowledging frees space.
+	ErrFull = errors.New("wal: disk limit reached")
+	// ErrTooLarge means a batch can never fit in a segment.
+	ErrTooLarge = errors.New("wal: batch too large")
+	// ErrClosed means the log has been closed.
+	ErrClosed = errors.New("wal: closed")
+	// ErrFailed means a disk error left the log unsafe to write. Reopen it to recover.
+	ErrFailed = errors.New("wal: failed")
+	// ErrNotFound means the offset is not stored, or was acknowledged and deleted.
+	ErrNotFound = errors.New("wal: offset not found")
+	// ErrCorrupt means data that was already confirmed as durable is damaged.
+	ErrCorrupt = errors.New("wal: corrupt data")
+)
+
+// maxGroupBytes stops a group commit from growing without limit.
+const maxGroupBytes = 4 << 20
+
+// idLen is the length of a hex-encoded log ID.
+const idLen = 32
+
+// Options configures a Log. Zero values take the defaults noted below.
+type Options struct {
+	Dir                string        // required; created if missing
+	SegmentBytes       int64         // size at which a new segment starts; default 16 MiB
+	MaxBytes           int64         // disk limit; default 1 GiB, at least 2*SegmentBytes
+	CheckpointInterval time.Duration // how often to save acknowledgements; default 1 s
+	Logger             *slog.Logger  // default slog.Default()
+
+	wrap func(*os.File) file // test hook for injecting disk errors
+}
+
+// setDefaults fills in unset options and rejects invalid ones.
+func (o *Options) setDefaults() error {
+	if o.Dir == "" {
+		return errors.New("wal: Dir is required")
+	}
+	if o.SegmentBytes == 0 {
+		o.SegmentBytes = 16 << 20
+	}
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 1 << 30
+	}
+	if o.CheckpointInterval == 0 {
+		o.CheckpointInterval = time.Second
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	if o.wrap == nil {
+		o.wrap = func(f *os.File) file { return f }
+	}
+	// Record positions are 32-bit, and a segment can overshoot by one group.
+	if o.SegmentBytes < 0 || o.SegmentBytes > 1<<30 {
+		return errors.New("wal: SegmentBytes must be between 1 byte and 1 GiB")
+	}
+	// The active segment is never deleted, so a smaller limit could leave the
+	// log full even after everything was acknowledged.
+	if o.MaxBytes < 2*o.SegmentBytes {
+		return errors.New("wal: MaxBytes must be at least twice SegmentBytes")
+	}
+	if o.CheckpointInterval < 0 {
+		return errors.New("wal: CheckpointInterval must be positive")
+	}
+	return nil
+}
+
+// Stats is a snapshot of the log's state.
+type Stats struct {
+	Pending  int   // records not yet acknowledged
+	Bytes    int64 // disk space used by segments
+	Segments int
+}
+
+type appendRequest struct {
+	payloads [][]byte
+	bytes    int64
+	first    uint64
+	err      error
+	done     chan struct{}
+}
+
+// Log is a durable message log. It is safe for concurrent use.
+type Log struct {
+	opts Options
+	log  *slog.Logger
+	id   string
+	lock *os.File // held to stop a second process from opening Dir
+
+	mu       sync.RWMutex // guards segments, their contents, bytes and closed
+	segments []*segment   // ordered by base; the last one is active
+	bytes    int64
+	closed   bool
+
+	requests chan *appendRequest // unbuffered, so no request is ever orphaned
+	closing  chan struct{}
+	failed   chan struct{}
+	failErr  error // set before failed is closed
+	wg       sync.WaitGroup
+	closeErr error
+	close1   sync.Once
+
+	ckptMu sync.Mutex
+	dirty  atomic.Bool // acknowledgements changed since the last checkpoint
+}
+
+// Open opens the log in opts.Dir, recovering it if needed.
+//
+// An incomplete or damaged tail in the newest segment is what a crash during a
+// write leaves behind, so it is dropped. Damage anywhere else returns ErrCorrupt.
+func Open(opts Options) (_ *Log, err error) {
+	if err := opts.setDefaults(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(opts.Dir, 0o750); err != nil {
+		return nil, fmt.Errorf("wal: create directory: %w", err)
+	}
+	l := &Log{
+		opts:     opts,
+		log:      opts.Logger,
+		requests: make(chan *appendRequest),
+		closing:  make(chan struct{}),
+		failed:   make(chan struct{}),
+	}
+	defer func() {
+		if err != nil {
+			_ = l.releaseFiles()
+		}
+	}()
+	if err := l.lockDir(); err != nil {
+		return nil, err
+	}
+	if err := l.recover(); err != nil {
+		return nil, err
+	}
+	l.wg.Go(l.writeLoop)
+	l.wg.Go(l.checkpointLoop)
+	return l, nil
+}
+
+// lockDir takes an exclusive lock on the directory, so that two processes cannot
+// write to the same log. The operating system releases it if the process dies.
+func (l *Log) lockDir() error {
+	f, err := os.OpenFile(filepath.Join(l.opts.Dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("wal: open lock file: %w", err)
+	}
+	l.lock = f
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("wal: %s is in use by another process: %w", l.opts.Dir, err)
+	}
+	return nil
+}
+
+// recover rebuilds the in-memory state from disk: log ID, segments, then
+// acknowledgements. For an empty directory it creates a new log.
+func (l *Log) recover() error {
+	entries, err := os.ReadDir(l.opts.Dir)
+	if err != nil {
+		return fmt.Errorf("wal: list segments: %w", err)
+	}
+	var bases []uint64
+	for _, e := range entries {
+		if base, ok := parseSegmentName(e.Name()); ok {
+			bases = append(bases, base)
+		}
+	}
+	slices.Sort(bases)
+
+	if err := l.loadID(len(bases) == 0); err != nil {
+		return err
+	}
+	if len(bases) == 0 {
+		return l.addSegment(0)
+	}
+	var next uint64
+	for i, base := range bases {
+		// Gaps are normal because acknowledged segments are deleted.
+		if base < next {
+			return fmt.Errorf("%w: segment %d overlaps the one before it", ErrCorrupt, base)
+		}
+		s, err := l.loadSegment(base, i == len(bases)-1)
+		if err != nil {
+			return err
+		}
+		next = s.end()
+	}
+	l.restoreAcks()
+	l.mu.Lock()
+	l.deleteAckedLocked()
+	l.mu.Unlock()
+	// Save now so that the checkpoint never describes records dropped above.
+	l.dirty.Store(true)
+	if err := l.checkpoint(); err != nil {
+		return fmt.Errorf("wal: write checkpoint: %w", err)
+	}
+	return nil
+}
+
+// loadID reads the log ID. A log with no segments always gets a new ID, because
+// its offsets restart at 0 and acknowledgements for an earlier log must not match.
+func (l *Log) loadID(empty bool) error {
+	path := filepath.Join(l.opts.Dir, "meta")
+	if !empty {
+		b, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("wal: read log ID: %w", err)
+		}
+		id := strings.TrimSpace(string(b))
+		if _, err := hex.DecodeString(id); err == nil && len(id) == idLen {
+			l.id = id
+			return nil
+		}
+		l.log.Warn("log ID is missing or damaged; creating a new one")
+	}
+	raw := make([]byte, idLen/2)
+	if _, err := rand.Read(raw); err != nil {
+		return fmt.Errorf("wal: create log ID: %w", err)
+	}
+	l.id = hex.EncodeToString(raw)
+	if err := writeFileAtomic(path, []byte(l.id+"\n")); err != nil {
+		return fmt.Errorf("wal: save log ID: %w", err)
+	}
+	return nil
+}
+
+// loadSegment opens and checks an existing segment. It drops a damaged tail only
+// if this is the newest segment; in any other, damage is an error.
+func (l *Log) loadSegment(base uint64, newest bool) (*segment, error) {
+	path := segmentPath(l.opts.Dir, base)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("wal: open segment: %w", err)
+	}
+	s := &segment{base: base, path: path, f: l.opts.wrap(f)}
+	l.segments = append(l.segments, s) // from here releaseFiles closes it
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("wal: stat segment: %w", err)
+	}
+	err = s.scan(info.Size())
+	if errors.Is(err, errBadRecord) {
+		if !newest {
+			return nil, fmt.Errorf("%w: %s at byte %d", ErrCorrupt, path, s.size)
+		}
+		l.log.Warn("dropping incomplete data at the end of the log",
+			"segment", path, "position", s.size, "dropped_bytes", info.Size()-s.size)
+		err = errors.Join(s.f.Truncate(s.size), s.f.Sync())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("wal: recover segment: %w", err)
+	}
+	l.bytes += s.size
+	return s, nil
+}
+
+// addSegment creates an empty segment and makes it the active one.
+func (l *Log) addSegment(base uint64) error {
+	path := segmentPath(l.opts.Dir, base)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("wal: create segment: %w", err)
+	}
+	if err := syncDir(l.opts.Dir); err != nil {
+		return errors.Join(fmt.Errorf("wal: sync directory: %w", err), f.Close(), os.Remove(path))
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.segments = append(l.segments, &segment{base: base, path: path, f: l.opts.wrap(f)})
+	l.deleteAckedLocked()
+	return nil
+}
+
+// ID identifies this log. It changes if the log is ever recreated empty.
+func (l *Log) ID() string { return l.id }
+
+// Failed is closed when a disk error makes the log unsafe to write to.
+func (l *Log) Failed() <-chan struct{} { return l.failed }
+
+// Append durably stores payloads at consecutive offsets and returns the first.
+//
+// ctx applies only until the write starts. An error other than ErrFull or
+// ErrTooLarge does not prove the records were not stored, so retries may
+// create duplicates.
+func (l *Log) Append(ctx context.Context, payloads [][]byte) (uint64, error) {
+	if len(payloads) == 0 {
+		return 0, errors.New("wal: empty batch")
+	}
+	r := &appendRequest{payloads: payloads, done: make(chan struct{})}
+	for _, p := range payloads {
+		r.bytes += headerSize + int64(len(p))
+	}
+	if r.bytes > l.opts.SegmentBytes {
+		return 0, ErrTooLarge
+	}
+	// Check first: select picks at random when several cases are ready.
+	if err := l.stopped(); err != nil {
+		return 0, err
+	}
+	select {
+	case l.requests <- r:
+		<-r.done
+		return r.first, r.err
+	case <-l.closing:
+		return 0, ErrClosed
+	case <-l.failed:
+		return 0, l.stopped()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// stopped returns why the log no longer accepts appends, or nil if it does.
+func (l *Log) stopped() error {
+	select {
+	case <-l.failed:
+		return fmt.Errorf("%w: %w", ErrFailed, l.failErr)
+	case <-l.closing:
+		return ErrClosed
+	default:
+		return nil
+	}
+}
+
+// writeLoop handles all appends in one goroutine until the log closes or fails.
+// A single writer keeps offsets consecutive and makes shared flushes simple.
+func (l *Log) writeLoop() {
+	var buf []byte
+	for l.stopped() == nil {
+		select {
+		case r := <-l.requests:
+			buf = l.commit(l.gather(r), buf[:0])
+		case <-l.closing:
+		}
+	}
+}
+
+// gather adds every append that is already waiting, so they share one flush.
+func (l *Log) gather(first *appendRequest) []*appendRequest {
+	group, size := []*appendRequest{first}, first.bytes
+	for size < maxGroupBytes {
+		select {
+		case r := <-l.requests:
+			group = append(group, r)
+			size += r.bytes
+		default:
+			return group
+		}
+	}
+	return group
+}
+
+// commit writes and flushes a group, then replies to every request in it. It
+// returns buf for reuse. Only the write loop calls it, and nothing else changes
+// the active segment's size or index, so it reads those without the lock.
+func (l *Log) commit(group []*appendRequest, buf []byte) []byte {
+	defer func() {
+		for _, r := range group {
+			close(r.done)
+		}
+	}()
+	rejectAll := func(err error) {
+		for _, r := range group {
+			r.err = err
+		}
+	}
+
+	active := l.active()
+	if active.size >= l.opts.SegmentBytes {
+		if err := l.addSegment(active.end()); err != nil {
+			rejectAll(err)
+			return buf
+		}
+		active = l.active()
+	}
+
+	l.mu.RLock()
+	free := l.opts.MaxBytes - l.bytes
+	l.mu.RUnlock()
+	next := active.end()
+	var sizes []int64
+	for _, r := range group {
+		if r.bytes > free {
+			r.err = ErrFull
+			continue
+		}
+		free -= r.bytes
+		r.first = next
+		for _, p := range r.payloads {
+			buf = appendRecord(buf, next, p)
+			sizes = append(sizes, headerSize+int64(len(p)))
+			next++
+		}
+	}
+	if len(sizes) == 0 {
+		return buf
+	}
+
+	if _, err := active.f.WriteAt(buf, active.size); err != nil {
+		rejectAll(fmt.Errorf("wal: write: %w", err))
+		// Remove the partial write. Flush too, or it could reappear after a
+		// power failure in a segment that recovery expects to be intact.
+		if undo := errors.Join(active.f.Truncate(active.size), active.f.Sync()); undo != nil {
+			l.fail(errors.Join(err, undo))
+		}
+		return buf
+	}
+	if err := active.f.Sync(); err != nil {
+		// Never retry: the kernel may have dropped the data and would then
+		// report the next flush as successful.
+		l.fail(err)
+		rejectAll(l.stopped())
+		return buf
+	}
+
+	l.mu.Lock()
+	for _, n := range sizes {
+		active.add(n)
+		l.bytes += n
+	}
+	l.mu.Unlock()
+	return buf
+}
+
+// active returns the newest segment, the only one that is written to.
+func (l *Log) active() *segment {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.segments[len(l.segments)-1]
+}
+
+// fail records an unrecoverable disk error and stops all further appends.
+func (l *Log) fail(err error) {
+	l.log.Error("log failed; reopen it to recover", "error", err)
+	l.failErr = err
+	close(l.failed) // only the write loop calls fail, and it then stops
+}
+
+// findLocked returns the segment holding offset and the record's index in it.
+func (l *Log) findLocked(offset uint64) (*segment, int, bool) {
+	i := sort.Search(len(l.segments), func(i int) bool { return l.segments[i].end() > offset })
+	if i == len(l.segments) || offset < l.segments[i].base {
+		return nil, 0, false
+	}
+	return l.segments[i], int(offset - l.segments[i].base), true
+}
+
+// Read returns the payload stored at offset.
+func (l *Log) Read(offset uint64) ([]byte, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return nil, ErrClosed
+	}
+	s, i, ok := l.findLocked(offset)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return s.read(i)
+}
+
+// Size returns the payload size at offset without reading it from disk. It
+// reports false if the record is acknowledged or not stored.
+func (l *Log) Size(offset uint64) (int, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	s, i, ok := l.findLocked(offset)
+	if !ok || s.isAcked(i) {
+		return 0, false
+	}
+	return int(s.recordSize(i) - headerSize), true
+}
+
+// NextPending returns the first unacknowledged offset at or after from.
+func (l *Log) NextPending(from uint64) (uint64, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	first := sort.Search(len(l.segments), func(i int) bool { return l.segments[i].end() > from })
+	for _, s := range l.segments[first:] {
+		start := 0
+		if from > s.base {
+			start = int(from - s.base)
+		}
+		if i, ok := s.nextPending(start); ok {
+			return s.base + uint64(i), true
+		}
+	}
+	return 0, false
+}
+
+// End returns the offset that the next record will get.
+func (l *Log) End() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.segments[len(l.segments)-1].end()
+}
+
+// Ack marks offsets as done and returns how many were pending. Unknown and
+// already acknowledged offsets are ignored.
+func (l *Log) Ack(offsets []uint64) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return 0
+	}
+	n := 0
+	for _, o := range offsets {
+		if s, i, ok := l.findLocked(o); ok && s.ack(i) {
+			n++
+		}
+	}
+	if n > 0 {
+		l.dirty.Store(true)
+		l.deleteAckedLocked()
+	}
+	return n
+}
+
+// deleteAckedLocked deletes full segments that have no pending records. The
+// active segment always stays, because its name preserves the next offset.
+func (l *Log) deleteAckedLocked() {
+	active := l.segments[len(l.segments)-1]
+	l.segments = slices.DeleteFunc(l.segments, func(s *segment) bool {
+		if s == active || !s.fullyAcked() {
+			return false
+		}
+		l.bytes -= s.size
+		if err := errors.Join(s.f.Close(), os.Remove(s.path)); err != nil {
+			// Harmless: the next start finds the file and tries again.
+			l.log.Warn("could not delete segment", "segment", s.path, "error", err)
+		}
+		return true
+	})
+}
+
+// Stats returns current totals.
+func (l *Log) Stats() Stats {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	st := Stats{Bytes: l.bytes, Segments: len(l.segments)}
+	for _, s := range l.segments {
+		st.Pending += s.pending()
+	}
+	return st
+}
+
+// checkpointLoop saves acknowledgements at a fixed interval until the log closes.
+func (l *Log) checkpointLoop() {
+	t := time.NewTicker(l.opts.CheckpointInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			if err := l.checkpoint(); err != nil {
+				l.log.Warn("could not save acknowledgements", "error", err)
+			}
+		case <-l.closing:
+			return
+		}
+	}
+}
+
+// Close finishes the write in progress, saves acknowledgements and releases
+// all files. It is safe to call more than once.
+func (l *Log) Close() error {
+	l.close1.Do(func() {
+		close(l.closing)
+		l.wg.Wait()
+		l.closeErr = errors.Join(l.checkpoint(), l.releaseFiles())
+	})
+	return l.closeErr
+}
+
+// releaseFiles closes every segment and releases the directory lock. It does not
+// save acknowledgements; Close does that first.
+func (l *Log) releaseFiles() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	var errs []error
+	for _, s := range l.segments {
+		errs = append(errs, s.f.Close())
+	}
+	if l.lock != nil {
+		errs = append(errs, l.lock.Close()) // also releases the lock
+	}
+	return errors.Join(errs...)
+}
+
+// checkpointPath returns the location of the checkpoint file.
+func (l *Log) checkpointPath() string { return filepath.Join(l.opts.Dir, "acks.ckpt") }

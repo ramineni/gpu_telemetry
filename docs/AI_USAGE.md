@@ -29,3 +29,18 @@ How AI assistance (Claude Code, using Claude Opus 5.5 and Sonnet 5.5) was used o
 | 11 | "how does this approach compares to kafka , why is this better in this scenario" | Comparison, added to the plan |
 
 The result is [message-queue.md](message-queue.md).
+
+## 3. Message queue: disk log (`internal/mq/wal`)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 12 | Approval of the queue plan (no typed prompt) | The disk log and its unit tests |
+| 13 | "ask for review before each milestone" | Work now pauses for review at every milestone |
+| 14 | "add a sequence diagram  for the flow in wal folder  , what is segment /checkpoint here , its the one data point in the csv file called a segement?" | `internal/mq/wal/README.md`, with a glossary and three sequence diagrams |
+| 15 | "add the comments for each func to explain what it does" | A comment on every function in the `wal` source files |
+
+The tests were also written by the AI. They cover a crash at every byte of the last write, damaged files, failing disks and concurrent use.
+
+**Where the AI fell short**
+- The first version read the segment list without its lock while acknowledgements could be deleting from it. The AI found this data race by rereading its own code, before any test ran.
+- The first tests never searched for pending messages beyond the first 64 in a segment. The coverage report showed the gap, and a test was added.
