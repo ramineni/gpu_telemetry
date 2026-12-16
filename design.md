@@ -33,6 +33,7 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 
 ## Future Goals
 
+- **Flush interval setting** for the broker log: flush every second instead of every batch, trading about a second of messages on a machine crash for lower latency.
 - **Broker replication**, so messages survive permanent loss of a broker's disk.
 - **Autoscaling on queue backlog** (for example KEDA) instead of CPU.
 - **Highly available PostgreSQL**, or TimescaleDB / ClickHouse at larger volumes.

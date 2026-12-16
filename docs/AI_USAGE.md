@@ -38,6 +38,14 @@ The result is [message-queue.md](message-queue.md).
 | 13 | "ask for review before each milestone" | Work now pauses for review at every milestone |
 | 14 | "add a sequence diagram  for the flow in wal folder  , what is segment /checkpoint here , its the one data point in the csv file called a segement?" | `internal/mq/wal/README.md`, with a glossary and three sequence diagrams |
 | 15 | "add the comments for each func to explain what it does" | A comment on every function in the `wal` source files |
+| 16 | "yes.. and the sequence diagram and the flow for leasing changes tfirst for review" | Committed the disk log, then wrote the leasing design with diagrams for review (`docs/message-queue-leasing.md`) before any code |
+| 17 | "add the comparision between leasing approach , and the topic/key based dividing to collector .. keep in mind the collector can scaled up and down at any given point of time" | New section in the leasing design comparing leasing with key-based partition assignment, with a scale-up diagram and a scenario table |
+| 18 | "why each record needs to be stored on disk compared to in memory" | Explanation of the trade-offs |
+| 19 | "not required, one line for in-memory vs disk .. add as future goal for flush interval setting .. regarding the questions, current approach sounds good, but for attempt limit , add a limit instead of forever retrying" | One line on disk vs memory, a flush-interval Future Goal, and a broker attempt limit with a dead-letter log |
+
+Prompt 19 led to a design problem the AI found while writing it: with an attempt limit, a database outage could dead-letter the whole backlog. The doc now says collectors stop fetching while the database is down.
+
+| 20 | "no, dont include for now" | Declined the proposed `Release` call, which moved to Future Goals |
 
 The tests were also written by the AI. They cover a crash at every byte of the last write, damaged files, failing disks and concurrent use.
 

@@ -15,6 +15,8 @@
 | Bounded | Memory, disk and request sizes all have limits |
 | **Not guaranteed** | Ordering, exactly-once, or survival of a lost broker disk |
 
+**Why disk and not memory:** a broker pod restart is routine in Kubernetes, and a memory-only queue would lose every unread message each time.
+
 ## Structure
 
 ```
@@ -96,7 +98,7 @@ message AckRequest     { string log_id = 1; repeated uint64 offsets = 2; }
 - Leases live in memory only. After a restart, every unacknowledged message is ready again.
 - A late `Ack` (after its lease expired) is **accepted**: the consumer did finish the work, and this avoids another redelivery.
 - Total leased messages are capped, so a stalled database cannot grow broker memory.
-- The broker does not limit delivery attempts. The collector moves invalid messages to `dead_letters`, then acknowledges them.
+- A message is handed out at most 10 times. After that it moves to the broker's dead-letter log instead of being retried again; see [message-queue-leasing.md](message-queue-leasing.md). The collector still moves invalid messages to its own `dead_letters` table and acknowledges them.
 
 ### Why leases instead of Kafka-style partitions
 
@@ -135,6 +137,8 @@ func (c *Consumer) Run(ctx context.Context, h Handler) error
 | Lease time | 30 s |
 | Maximum fetch wait | 20 s |
 | Maximum leased messages | 50,000 |
+| Maximum delivery attempts | 10 |
+| Dead-letter log limit | 64 MiB |
 | Maximum batch | 1,000 messages or 1 MiB |
 
 At the default streaming rate (about 247 messages/s, 110 KB/s), three brokers can buffer roughly 8 hours of database downtime.
@@ -166,3 +170,11 @@ Each milestone includes its tests and an `AI_USAGE.md` entry. It is reviewed, th
 - **Key cases:** torn writes, damaged older segments, lost checkpoints, failed flushes, late acks, wrong `log_id`, full disk, and draining after full.
 - **Crash test:** run 3 real broker processes with producers and consumers, `kill -9` one repeatedly and restart it. Every successfully published ID must be consumed at least once. This covers process crashes, not power loss.
 - **`make bench`:** target of 25,000 messages/s at 450 bytes on one broker. macOS flushes are slower than on typical Linux servers, so results will state the machine used.
+
+## Future goals for the queue
+
+- **Flush interval setting:** flush the log every second instead of every batch. It would keep protection against a process crash, and risk about a second of messages on a whole-machine crash, in return for lower latency. Defaults to every batch.
+- **Lease renewal:** let a slow collector extend its lease.
+- **Release call:** return fetched messages to the queue without using an attempt, for example when the database is down.
+- **Key-group leasing:** lease a group of keys at a time to keep per-GPU order.
+- **Replication:** see `design.md`.
