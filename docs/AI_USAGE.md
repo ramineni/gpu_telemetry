@@ -144,6 +144,8 @@ The latency figures come from a throwaway test of the disk log, run twice and ke
 | 52 | "ok, what is next milestone now" | The milestone list, with milestone 4 awaiting review |
 | 53 | "instead of producer , consumer , can we use the names for the types , funcs from the project for readablity , like streamer, collector , metrics etc ." | A list of proposed renames for review |
 | 54 | "yes, go ahead" | `Producer` became `StreamerClient` and `Consumer` became `CollectorClient`, with files, tests, metric labels and docs; the producer's attempt timeout default lowered to 1 s; an outdated comment fixed |
+| 55 | "yes, approve and commit milestone 4" | Two commits: the client, and the design and database documents |
+| 56 | "list the other tasks for completion of functionality" | The remaining milestones, with what each needs |
 
 The AI profiled the sample CSV before choosing the keys. It has not run the SQL: PostgreSQL is not installed, and its attempt to try the schema in a temporary in-process build was blocked by the tool's permission check. Sizes in the document are estimates.
 
@@ -152,3 +154,18 @@ The AI profiled the sample CSV before choosing the keys. It has not run the SQL:
 - It kept `message_id` in the key and a `dead_letters` table, although neither was needed. Prompts 45 and 46 removed them.
 - Its first answer on rendezvous hashing was easy to misread as choosing the broker. Prompt 49 exposed this.
 - The client was first named after generic queue roles. Prompt 53 asked for the project's own names.
+
+## 9. Storage and collector (milestone 6)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 57 | "lets start with milestone 6 . Act as lead developer, follow the recent design for storage and collector, write clean, maintainable and well documented code and interfaces with clear logging and error handling , not to reinvent funcs which are widely used and availble in external libraries , handle error paths and memory management gracefully. Also naming conventions, use which are close/relavant to prject can be easily visualized for this project (like streamer, collector, metrics etc), not some generic names . Store this in claude.md as well , this needs to be followed across the project" | `CLAUDE.md` with the conventions, the `Reading` message, the shared `config` package, the `store` package and its migration, the `collector` package, and the `collector`, `migrate` and `retention` commands |
+| 58 | "yes, go ahead" (to installing PostgreSQL 17 with Homebrew and running a temporary server for the tests) | The PostgreSQL tests ran and passed. Measurements of size, query plans and delete speed, and a shared `storetest` package for tests |
+
+**Where the AI fell short**
+- The first collector shutdown code waited for the admin server a second time after it had already stopped, which would have hung. Found by rereading it, before any test ran.
+- All tests passed on the first run. Breaking the code on purpose in 15 places showed that two changes got through: the wiring that stops fetching while the database is down, and the removal of duplicate GPUs before saving. A test was added for the first. The second is caught only by the PostgreSQL tests, which have not been run.
+- The SQL had never run when the code was written: no PostgreSQL was installed, and installing software needs the user's approval. After approval (prompt 58), PostgreSQL 17 was installed with Homebrew and run on a temporary port.
+- Running it found two mistakes in `docs/database.md`: the size was estimated at 4.5 GB a day and measures 6.6 GB, and the cursor query repeated the start-time condition, which was slower than the row comparison alone and could make PostgreSQL sort the whole range. Both were corrected.
+- One of eight deliberate SQL bugs got through the first PostgreSQL tests (the error path of the GPU save, which valid SQL never reaches). A test with a row the database refuses was added.
+- An earlier attempt to try the schema in a temporary in-process PostgreSQL was blocked, which is why the design was first written without running it.

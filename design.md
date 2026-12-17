@@ -151,7 +151,9 @@ These apply to the message queue. The data is telemetry: one late or missing rea
 
 ```
 cmd/{streamer,broker,collector,gateway}/   entry points
+cmd/{migrate,retention}/                    database setup and the hourly delete
 proto/mq/v1/                               queue API definition
+proto/telemetry/v1/                        the Reading message that streamers send
 internal/mq/{wal,broker,client}/           custom queue
 internal/{streamer,collector,api,store}/   component logic, DB access, migrations
 internal/{config,observability}/           shared config, logs, metrics

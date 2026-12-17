@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package telemetry.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "gputelemetry/proto/telemetry/v1;telemetryv1";
+
+// Reading is one metric value of one GPU at one time. A streamer packs each
+// Reading into the payload of a queue message, and a collector unpacks it and
+// saves it to the telemetry database.
+//
+// Besides the value it carries the GPU's details, so that the collector can
+// keep the list of GPUs up to date without a separate feed.
+message Reading {
+  // Identifies the GPU, for example "GPU-5fd4f087-86f3-7a43-b711-4771313afc50".
+  string gpu_uuid = 1;
+  // The DCGM metric, for example "DCGM_FI_DEV_GPU_UTIL".
+  string metric_name = 2;
+  double value = 3;
+  // When the streamer took the reading. Resending it keeps the same time, so
+  // the database can recognise a repeat.
+  google.protobuf.Timestamp timestamp = 4;
+
+  // The GPU's details.
+  uint32 gpu_index = 5;     // slot on the host, 0 to 7 in the sample data
+  string device = 6;        // for example "nvidia0"
+  string model_name = 7;    // for example "NVIDIA H100 80GB HBM3"
+  string hostname = 8;      // the machine the GPU is in
+  string driver_version = 9; // optional
+
+  // The workload using the GPU. All optional; empty in the sample data.
+  string namespace = 10;
+  string pod = 11;
+  string container = 12;
+}

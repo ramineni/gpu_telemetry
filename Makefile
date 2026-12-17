@@ -10,7 +10,7 @@ COVER_PKGS = $(shell go list ./... | grep -v /proto/)
 CMDS     := $(notdir $(patsubst %/,%,$(dir $(wildcard cmd/*/main.go))))
 
 .DEFAULT_GOAL := help
-.PHONY: help build fmt vet lint test coverage coverage-html tidy clean proto proto-lint
+.PHONY: help build fmt vet lint test test-db coverage coverage-html tidy clean proto proto-lint
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -30,6 +30,10 @@ lint: ## Run golangci-lint (must be installed)
 
 test: ## Run unit tests with the race detector
 	go test -race -count=1 ./...
+
+test-db: ## Run the tests that need PostgreSQL (set TELEMETRY_TEST_DATABASE_URL)
+	@test -n "$$TELEMETRY_TEST_DATABASE_URL" || { echo "set TELEMETRY_TEST_DATABASE_URL, for example postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable"; exit 1; }
+	go test -race -count=1 ./internal/store/... ./internal/collector/...
 
 coverage: ## Run tests and print per-function and total coverage
 	@mkdir -p $(COVER_DIR)
