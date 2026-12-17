@@ -6,8 +6,12 @@ package system
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gputelemetry/internal/api"
 	"gputelemetry/internal/collector"
 	"gputelemetry/internal/mq/client"
 	"gputelemetry/internal/mq/mqtest"
@@ -214,4 +219,52 @@ func TestNoConfirmedReadingIsLostWhenABrokerRestartsAndACollectorStops(t *testin
 	}
 	assert.Zero(t, missing, "readings confirmed by a broker but missing from the database")
 	t.Logf("%d readings confirmed, %d saved", published, len(saved))
+}
+
+// The API shows what the rest of the pipeline saved: every GPU of the
+// recording, and for one GPU the readings of one pass, found by a time range
+// whose two ends are that pass's time.
+func TestTheAPIServesWhatTheStreamersSent(t *testing.T) {
+	p := newPipeline(t, 3)
+	p.startStreamers([]string{"10.244.0.1", "10.244.0.2"}, time.Hour, newConfirmedIDs()) // one pass each
+	p.startCollector()
+	want := p.rec.Readings()
+	require.Eventually(t, func() bool { return p.db.Count(t, "telemetry") == want }, 30*time.Second, 50*time.Millisecond)
+
+	srv := httptest.NewServer(api.New(api.Options{Reader: p.db}).Handler())
+	t.Cleanup(srv.Close)
+	get := func(path string, into any) {
+		t.Helper()
+		resp, err := http.Get(srv.URL + path)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, path)
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(into))
+	}
+
+	var gpus struct {
+		GPUs []struct{ UUID string } `json:"gpus"`
+	}
+	get("/api/v1/gpus", &gpus)
+	assert.Len(t, gpus.GPUs, len(p.rec.GPUs), "every GPU of the recording is listed")
+
+	// One pass is one time, because a streamer stamps a whole pass alike, so
+	// both ends of the range being that time must give the GPU's 10 readings.
+	var passTime time.Time
+	require.NoError(t, p.db.Pool.QueryRow(context.Background(),
+		`SELECT ts FROM telemetry WHERE gpu_uuid = $1 LIMIT 1`, gpus.GPUs[0].UUID).Scan(&passTime))
+	at := url.QueryEscape(passTime.UTC().Format(time.RFC3339Nano))
+	var page struct {
+		Readings []struct {
+			MetricName string  `json:"metric_name"`
+			Value      float64 `json:"value"`
+		} `json:"readings"`
+	}
+	get("/api/v1/gpus/"+url.PathEscape(gpus.GPUs[0].UUID)+"/telemetry?start_time="+at+"&end_time="+at, &page)
+	assert.Len(t, page.Readings, 10, "start_time and end_time are both included")
+	names := map[string]bool{}
+	for _, r := range page.Readings {
+		names[r.MetricName] = true
+	}
+	assert.Len(t, names, 10, "one reading for each metric")
 }

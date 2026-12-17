@@ -217,3 +217,145 @@ func TestSaveReadingsReportsARefusedRowAndSavesNothing(t *testing.T) {
 	assert.Zero(t, d.Count(t, "gpus"))
 	assert.Zero(t, d.Count(t, "telemetry"))
 }
+
+func saveGPUs(t *testing.T, d *storetest.Database, uuids ...string) {
+	t.Helper()
+	var gpus []store.GPU
+	var readings []store.Reading
+	for _, u := range uuids {
+		gpus = append(gpus, gpu(u, t0))
+		readings = append(readings, reading(u, "M", t0, 1))
+	}
+	_, err := d.SaveReadings(context.Background(), gpus, readings)
+	require.NoError(t, err)
+}
+
+func TestListGPUsPagesInUUIDOrder(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	saveGPUs(t, d, "GPU-c", "GPU-a", "GPU-e", "GPU-b", "GPU-d")
+
+	var got []string
+	after := ""
+	for pages := 0; ; pages++ {
+		require.Less(t, pages, 10, "paging does not end")
+		page, err := d.ListGPUs(ctx, after, 2)
+		require.NoError(t, err)
+		for _, g := range page.GPUs {
+			got = append(got, g.UUID)
+		}
+		if !page.More {
+			break
+		}
+		after = page.GPUs[len(page.GPUs)-1].UUID
+	}
+	assert.Equal(t, []string{"GPU-a", "GPU-b", "GPU-c", "GPU-d", "GPU-e"}, got)
+
+	page, err := d.ListGPUs(ctx, "", 5)
+	require.NoError(t, err)
+	assert.False(t, page.More, "a page that is exactly full, with nothing after it, is the last")
+	g := page.GPUs[0]
+	assert.Equal(t, store.KnownGPU{
+		UUID: "GPU-a", Index: 3, Device: "nvidia3", ModelName: "NVIDIA H100 80GB HBM3", Hostname: "host-1",
+		DriverVersion: "535.129.03", FirstSeen: t0, LastSeen: t0,
+	}, g)
+}
+
+func TestListGPUsOfAnEmptyDatabaseIsEmpty(t *testing.T) {
+	d := storetest.New(t)
+	page, err := d.ListGPUs(context.Background(), "", 10)
+	require.NoError(t, err)
+	assert.Empty(t, page.GPUs)
+	assert.False(t, page.More)
+}
+
+func TestReadReadingsReturnsTimeOrderWithInclusiveBounds(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	var rs []store.Reading
+	for i := range 5 { // 12:00:00 to 12:00:04, two metrics each, saved out of order
+		at := t0.Add(time.Duration(4-i) * time.Second)
+		rs = append(rs, reading("GPU-a", "B", at, float64(i)), reading("GPU-a", "A", at, float64(i)))
+	}
+	rs = append(rs, reading("GPU-b", "A", t0, 99)) // another GPU, never returned
+	_, err := d.SaveReadings(ctx, []store.GPU{gpu("GPU-a", t0), gpu("GPU-b", t0)}, rs)
+	require.NoError(t, err)
+
+	start, end := t0.Add(time.Second), t0.Add(3*time.Second)
+	page, err := d.ReadReadings(ctx, store.ReadingsQuery{GPUUUID: "GPU-a", Start: &start, End: &end, Limit: 100})
+	require.NoError(t, err)
+	assert.False(t, page.More)
+	var got []string
+	for _, r := range page.Readings {
+		got = append(got, r.Timestamp.Format("05")+r.MetricName)
+	}
+	assert.Equal(t, []string{"01A", "01B", "02A", "02B", "03A", "03B"}, got,
+		"both bounds are included, and metrics at one time are in name order")
+	assert.Equal(t, "GPU-a", page.Readings[0].GPUUUID)
+	assert.Equal(t, time.UTC, page.Readings[0].Timestamp.Location())
+}
+
+func TestReadReadingsFollowedByCursorReturnsEveryReadingOnce(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	var rs []store.Reading
+	for i := range 20 {
+		at := t0.Add(time.Duration(i) * time.Second)
+		rs = append(rs, reading("GPU-a", "A", at, float64(i)), reading("GPU-a", "B", at, float64(i)))
+	}
+	_, err := d.SaveReadings(ctx, []store.GPU{gpu("GPU-a", t0)}, rs)
+	require.NoError(t, err)
+
+	start, end := t0.Add(2*time.Second), t0.Add(17*time.Second)
+	for _, size := range []int{1, 3, 7, 16, 31, 32, 33, 100} { // 32 readings: 16 and 32 end exactly on the last reading // a page ends between metrics of one time for the odd sizes
+		var got []store.Reading
+		var after *store.ReadingKey
+		for pages := 0; ; pages++ {
+			require.Less(t, pages, 100, "paging does not end")
+			page, err := d.ReadReadings(ctx, store.ReadingsQuery{GPUUUID: "GPU-a", Start: &start, End: &end, After: after, Limit: size})
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(page.Readings), size)
+			got = append(got, page.Readings...)
+			if len(got) == 32 {
+				require.False(t, page.More, "page size %d: the page with the last reading says nothing follows", size)
+			}
+			if !page.More {
+				break
+			}
+			last := page.Readings[len(page.Readings)-1]
+			after = &store.ReadingKey{Timestamp: last.Timestamp, MetricName: last.MetricName}
+		}
+		require.Len(t, got, 32, "page size %d: readings from 2 s to 17 s, two metrics each", size)
+		assert.Equal(t, got[0].Timestamp, start)
+		assert.Equal(t, got[31].Timestamp, end)
+	}
+}
+
+func TestReadReadingsToldApartUnknownGPUAndEmptyRange(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	saveGPUs(t, d, "GPU-a")
+
+	start := t0.Add(time.Hour)
+	page, err := d.ReadReadings(ctx, store.ReadingsQuery{GPUUUID: "GPU-a", Start: &start, Limit: 10})
+	require.NoError(t, err, "a known GPU with nothing in the range is not an error")
+	assert.Empty(t, page.Readings)
+
+	_, err = d.ReadReadings(ctx, store.ReadingsQuery{GPUUUID: "GPU-zzz", Limit: 10})
+	assert.ErrorIs(t, err, store.ErrGPUNotFound)
+}
+
+func TestReadOnlyConnectionsRefuseWrites(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	saveGPUs(t, d, "GPU-a")
+	ro, err := store.Open(ctx, store.Options{URL: d.URL, ReadOnly: true})
+	require.NoError(t, err)
+	t.Cleanup(ro.Close)
+
+	_, err = ro.SaveReadings(ctx, []store.GPU{gpu("GPU-b", t0)}, []store.Reading{reading("GPU-b", "M", t0, 1)})
+	assert.Error(t, err, "writing through a read-only connection")
+	page, err := ro.ListGPUs(ctx, "", 10)
+	require.NoError(t, err, "reading still works")
+	assert.Len(t, page.GPUs, 1)
+}

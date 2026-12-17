@@ -28,6 +28,11 @@ type Options struct {
 	// AppName shows next to each connection in pg_stat_activity, for example
 	// "collector".
 	AppName string
+	// ReadOnly makes every connection refuse writes, whatever the database
+	// user is allowed to do. The API gateway sets it, so a bug there cannot
+	// change data. It is a second guard next to a read-only database role
+	// (docs/database.md, Access).
+	ReadOnly bool
 }
 
 // TelemetryDB is a pool of connections to the telemetry database. It is safe
@@ -56,6 +61,9 @@ func Open(ctx context.Context, opts Options) (*TelemetryDB, error) {
 	}
 	if opts.AppName != "" {
 		cfg.ConnConfig.RuntimeParams["application_name"] = opts.AppName
+	}
+	if opts.ReadOnly {
+		cfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

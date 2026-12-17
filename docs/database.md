@@ -1,6 +1,6 @@
 # Database: tables, keys and queries
 
-**Status: the writing side (tables, migration, collector, clean-up job) is implemented. The reading side (the API gateway) is not.** The SQL has been run against PostgreSQL 17.12 by the tests in `internal/store` and `internal/collector`, and its size and speed were measured on an hour of generated data (see [Measured](#measured)). The tests that need a server run when `TELEMETRY_TEST_DATABASE_URL` is set and are skipped otherwise; `make test-db` runs them.
+**Status: implemented: the writing side (tables, migration, collector, clean-up job) and the reading side (`ListGPUs` and `ReadReadings` in `internal/store`, served by the API gateway, see [api.md](api.md)).** The SQL has been run against PostgreSQL 17.12 by the tests in `internal/store` and `internal/collector`, and its size and speed were measured on an hour of generated data (see [Measured](#measured)). The tests that need a server run when `TELEMETRY_TEST_DATABASE_URL` is set and are skipped otherwise; `make test-db` runs them.
 
 | Part | Where |
 |---|---|
@@ -8,6 +8,7 @@
 | Saving readings, deleting expired ones | `internal/store` (`SaveReadings`, `DeleteReadingsBefore`) |
 | Turning messages into rows | `internal/collector`, run by `cmd/collector` |
 | Hourly delete | `cmd/retention`, run as a CronJob (chart comes with the Helm milestone) |
+| Reading for the API | `internal/store/read.go`, served by `cmd/gateway` |
 
 PostgreSQL has one writer (the collectors) and one reader (the API gateway, which queries it directly). The keys are chosen from the API's queries.
 

@@ -10,7 +10,7 @@ COVER_PKGS = $(shell go list ./... | grep -v /proto/)
 CMDS     := $(notdir $(patsubst %/,%,$(dir $(wildcard cmd/*/main.go))))
 
 .DEFAULT_GOAL := help
-.PHONY: help build fmt vet lint test test-db coverage coverage-html tidy clean proto proto-lint
+.PHONY: help build fmt vet lint test test-db coverage coverage-html tidy clean proto proto-lint openapi
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -55,4 +55,9 @@ proto: ## Regenerate Go code from proto/ (tools are pinned in tools/, no protoc 
 	$(BUF) lint
 	$(BUF) generate
 
-# Added in later steps: openapi, bench, docker-build, helm-lint, kind-up, deploy.
+openapi: ## Regenerate api/openapi.yaml from the Go types (a unit test fails when it is stale)
+	@mkdir -p $(BIN_DIR)
+	go run ./cmd/gateway openapi > $(BIN_DIR)/openapi.tmp.yaml
+	mv $(BIN_DIR)/openapi.tmp.yaml api/openapi.yaml
+
+# Added in later steps: bench, docker-build, helm-lint, kind-up, deploy.

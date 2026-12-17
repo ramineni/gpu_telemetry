@@ -100,8 +100,8 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 **API**
 - `GET /api/v1/gpus`
 - `GET /api/v1/gpus/{uuid}/telemetry?start_time=&end_time=&limit=&cursor=`
-- Times are RFC 3339. Bad input returns 400, an unknown GPU 404.
-- Results are paged so one request cannot exhaust memory; following `next_cursor` returns every entry.
+- Times are RFC 3339. Bad input returns 400, an unknown GPU 404, an unreachable database 503.
+- Both lists are paged so one request cannot exhaust memory; following `next_cursor` returns every entry. Details, errors and settings: [docs/api.md](docs/api.md).
 - Built with Huma, which generates OpenAPI 3.1 from the Go types, so the spec cannot drift from the code.
 
 ### Behaviour under failure
@@ -150,7 +150,7 @@ These apply to the message queue. The data is telemetry: one late or missing rea
 ## Repository layout (in `/Users/vellanki/Documents/code`)
 
 ```
-cmd/{streamer,broker,collector,gateway}/   entry points
+cmd/{streamer,broker,collector,gateway}/   entry points (gateway also prints the OpenAPI document)
 cmd/{migrate,retention}/                    database setup and the hourly delete
 test/system/                               streamers, brokers, collectors and PostgreSQL together
 proto/mq/v1/                               queue API definition

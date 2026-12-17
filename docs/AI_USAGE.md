@@ -178,6 +178,8 @@ The AI profiled the sample CSV before choosing the keys. It has not run the SQL:
 | # | Prompt (verbatim) | What the AI produced |
 |---|---|---|
 | 62 | "start milestone 7, the streamer" | `internal/streamer` (recording, ownership, peers, the pass), `cmd/streamer`, `docs/streamer.md`, a shared `mqtest` broker for tests, and `test/system`, the first test of streamers, real brokers, collectors and PostgreSQL together |
+| 63 | "isnt this redudant , we need it in collector + streamer?" (about `RecordedGPU`) | A comparison of the three GPU shapes (wire message, database row, recording) and a recommendation to keep all three, with the one change that would remove a copy and why it was not made |
+| 64 | "approve milestone 7 as it is and commit it" | Milestone 7 committed as `e4ea81b` |
 
 **Where the AI fell short**
 - The first version of one test read the fake broker's list without its lock while the streamer wrote it. The race detector caught it; it was a mistake in the test, not in the streamer.
@@ -185,3 +187,17 @@ The AI profiled the sample CSV before choosing the keys. It has not run the SQL:
 - Breaking the code on purpose found three gaps in the first tests: a second outage was not warned about again, an unchanged peer list was not checked to be left alone, and one shortcut for empty passes has no visible effect. The first two got tests.
 - The end-to-end test was checked by making the client report success without sending. The test failed as it should.
 - Nothing yet measures how long it takes for streamers to take over a dead streamer's GPUs; the times in `docs/streamer.md` are estimates.
+
+## 11. API gateway (milestone 8)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 65 | "start milestone 8, the API gateway" | `internal/api` (routes, cursors, errors, metrics, server), `cmd/gateway`, the read side of `internal/store`, `api/openapi.yaml` generated from the code, `docs/api.md`, and the API added to the system test |
+| 66 | "what does kubernetes uses to build REST API" | An explanation of the Kubernetes API server (`k8s.io/apiserver`, go-restful, generated OpenAPI) compared with Huma, and a recommendation not to change |
+| 67 | "approve milestone 8 and commit it" | Milestone 8 committed |
+
+**Where the AI fell short**
+- The first version took the optional times as `*time.Time`. Huma panics at start-up on pointer query parameters; the panic showed on the first run. The times became strings with `format: date-time`, parsed by the handler.
+- The first generated OpenAPI document described responses the API never gives: `422` (Huma's default for refused requests, while `design.md` says `400`) and lists that may be `null`. Both were found by reading the generated file, not by a test, and tests were then added so they cannot return.
+- All the new tests passed on the first run. Breaking the code on purpose in 23 places showed that two got through. The gateway's read-only connection setting could be removed unnoticed, because nothing the API does writes. It was moved into a small function with a test. The other was a page that is exactly full: the paging test accepted an extra empty page, so a wrong "there is more" went unnoticed. The test now requires the last page to say nothing follows.
+- The first draft of `docs/api.md` said a full page is about 2 MB. Measured, it is 1.0 MB (a fake database, 10,000 readings). The speed of the HTTP layer under load, and the gateway against a real cluster, are still not measured.

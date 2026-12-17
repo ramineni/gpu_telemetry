@@ -8,6 +8,16 @@ make test      # unit tests (race detector)
 make coverage  # coverage report
 ```
 
+## API
+
+```
+make openapi                                      # regenerate api/openapi.yaml
+GATEWAY_DATABASE_URL=postgres://... bin/gateway   # REST API on :8080, admin on :9100
+curl 'localhost:8080/api/v1/gpus?limit=5'
+```
+
+Routes, paging, errors and settings: [docs/api.md](docs/api.md). The OpenAPI document is [api/openapi.yaml](api/openapi.yaml).
+
 ## Message queue broker
 
 ```
