@@ -190,7 +190,7 @@ func TestBrokerServesSurvivesRestartAndShutsDownCleanly(t *testing.T) {
 	}
 	if code, body := httpGet(t, "http://"+b.adminAddr+"/metrics"); code != 200 ||
 		!strings.Contains(body, "mq_broker_published_messages_total 3") ||
-		!strings.Contains(body, `mq_broker_grpc_requests_total{code="OK",method="/mq.v1.QueueService/Publish"} 1`) {
+		!strings.Contains(body, `grpc_server_handled_total{grpc_code="OK",grpc_method="Publish",grpc_service="mq.v1.QueueService",grpc_type="unary"} 1`) {
 		t.Errorf("/metrics = %d, lacks the queue and call counters", code)
 	}
 	if err := b.stop(t); err != nil {

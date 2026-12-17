@@ -6,13 +6,13 @@ import (
 )
 
 // Message is one unit of data in the queue. The broker never looks inside
-// Payload. ID identifies the message so consumers can discard repeats.
+// Payload. ID identifies the message so collectors can discard repeats.
 type Message struct {
 	ID      string
 	Payload []byte
 }
 
-// Delivery is a message handed to a consumer under a lease.
+// Delivery is a message handed to a collector under a lease.
 type Delivery struct {
 	Offset  uint64 // position in the log; pass it back to Ack
 	Message Message

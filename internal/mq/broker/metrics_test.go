@@ -26,7 +26,7 @@ mq_broker_acked_messages_total 1
 # HELP mq_broker_expired_leases_total Leases that ended without an acknowledgement.
 # TYPE mq_broker_expired_leases_total counter
 mq_broker_expired_leases_total 1
-# HELP mq_broker_leased_messages Messages currently held by a consumer.
+# HELP mq_broker_leased_messages Messages currently held by a collector.
 # TYPE mq_broker_leased_messages gauge
 mq_broker_leased_messages 1
 # HELP mq_broker_pending_messages Messages stored and not yet acknowledged.

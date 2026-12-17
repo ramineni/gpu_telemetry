@@ -1,5 +1,5 @@
 // Command broker runs one message queue broker. Brokers are independent
-// shards: they do not talk to each other, and producers and consumers spread
+// shards: they do not talk to each other, and streamers and collectors spread
 // themselves across all of them.
 package main
 
@@ -84,7 +84,8 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(grpc
 
 	reg := observability.NewRegistry()
 	reg.MustRegister(broker.NewCollector(q, mainLog, deadLog))
-	metrics := observability.NewGRPCMetrics(reg, "mq_broker")
+	metrics := observability.NewGRPCMetrics()
+	reg.MustRegister(metrics)
 
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
@@ -112,7 +113,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(grpc
 	}
 
 	srv := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(metrics.UnaryInterceptor(logger)),
+		observability.UnaryInterceptors(metrics, logger),
 		grpc.MaxRecvMsgSize(maxMessageBytes),
 		grpc.MaxSendMsgSize(maxMessageBytes),
 		// Clients ping every 30 s to notice dead connections. The default
@@ -121,6 +122,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(grpc
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
 	mqv1.RegisterQueueServiceServer(srv, broker.NewServer(q))
+	metrics.InitializeMetrics(srv) // start every series at zero
 
 	adminCtx, stopAdmin := context.WithCancel(context.Background())
 	defer stopAdmin()

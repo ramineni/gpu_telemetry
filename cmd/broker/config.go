@@ -43,7 +43,7 @@ func parseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.Int64Var(&c.SegmentBytes, "segment-bytes", 16<<20, "size of one log segment file, in bytes")
 	fs.Int64Var(&c.MaxBytes, "max-bytes", 1<<30, "disk limit of the message log, in bytes; at least twice segment-bytes")
 	fs.Int64Var(&c.DeadMaxBytes, "dead-max-bytes", 64<<20, "disk limit of the dead-letter log, in bytes; at least 8 MiB")
-	fs.DurationVar(&c.LeaseTTL, "lease-ttl", 30*time.Second, "how long a consumer may hold a message before it is redelivered")
+	fs.DurationVar(&c.LeaseTTL, "lease-ttl", 30*time.Second, "how long a collector may hold a message before it is redelivered")
 	fs.IntVar(&c.MaxLeased, "max-leased", 50_000, "most messages leased at once")
 	fs.IntVar(&c.MaxInflight, "max-inflight-publishes", 64, "most Publish calls handled at once; more are answered RESOURCE_EXHAUSTED")
 	fs.IntVar(&c.MaxAttempts, "max-attempts", 10, "deliveries before a message moves to the dead-letter log")

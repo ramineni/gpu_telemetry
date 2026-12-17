@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/renameio/v2"
 )
 
 func testOptions(dir string) Options {
@@ -253,6 +255,28 @@ func TestDamagedOlderSegmentRefusesToOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPending(t, mustOpen(t, o), 0, 1)
+}
+
+func TestOpenRemovesLeftoverTempFiles(t *testing.T) {
+	o := testOptions(t.TempDir())
+	mustClose(t, mustOpen(t, o))
+	// Create one exactly as a crash would: started, but never renamed.
+	f, err := renameio.NewPendingFile(filepath.Join(o.Dir, checkpointName), renameio.WithTempDir(o.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.File.Close()
+	other := filepath.Join(o.Dir, ".keep") // not ours
+	if err := os.WriteFile(other, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, mustOpen(t, o))
+	if _, err := os.Stat(f.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("leftover temporary file: %v, want it removed", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("unrelated file: %v, want it kept", err)
+	}
 }
 
 func TestReadDetectsDamage(t *testing.T) {

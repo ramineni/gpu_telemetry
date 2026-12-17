@@ -162,16 +162,16 @@ func TestFetchLeasesInOrderAndAck(t *testing.T) {
 	})
 }
 
-// The central guarantee: however many consumers fetch at once, no message is
+// The central guarantee: however many collectors fetch at once, no message is
 // leased to two of them. Run with -race.
-func TestConsumersNeverShareAMessage(t *testing.T) {
-	const total, consumers = 2000, 10
+func TestCollectorsNeverShareAMessage(t *testing.T) {
+	const total, collectors = 2000, 10
 	run(t, nil, func(e *env) {
 		e.publish(0, total)
 		var mu sync.Mutex
 		seen := map[uint64]int{}
 		var wg sync.WaitGroup
-		for range consumers {
+		for range collectors {
 			wg.Go(func() {
 				for {
 					ds, err := e.q.Fetch(context.Background(), 7, 0)

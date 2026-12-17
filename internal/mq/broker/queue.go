@@ -1,5 +1,5 @@
 // Package broker turns the disk log into a queue: it leases messages to
-// consumers, redelivers them when a lease expires, and sets aside messages
+// collectors, redelivers them when a lease expires, and sets aside messages
 // that keep failing.
 //
 // The queue tracks offsets only. Payloads stay on disk and are read when a
@@ -58,7 +58,7 @@ type Options struct {
 	Log        Log           // required
 	DeadLetter DeadLetterLog // required
 
-	LeaseTTL         time.Duration // how long a consumer holds a message; default 30 s
+	LeaseTTL         time.Duration // how long a collector holds a message; default 30 s
 	MaxLeased        int           // messages leased at once; default 50,000
 	MaxInflight      int           // Publish calls handled at once; default 64
 	MaxAttempts      int           // deliveries before dead-lettering; default 10
@@ -121,7 +121,7 @@ type entry struct {
 // Stats is a snapshot of the queue's counters.
 type Stats struct {
 	Pending     int // stored and not acknowledged, including those below
-	Leased      int // currently held by a consumer
+	Leased      int // currently held by a collector
 	Redelivery  int // expired and waiting to be handed out again
 	Quarantined int // unreadable messages that are skipped but kept on disk
 
@@ -129,7 +129,7 @@ type Stats struct {
 	DeadLettered, DeadLetterDropped, BusyRejections   uint64
 }
 
-// Queue leases messages from a Log to consumers. It is safe for concurrent use.
+// Queue leases messages from a Log to collectors. It is safe for concurrent use.
 type Queue struct {
 	opts Options
 	log  Log
@@ -172,10 +172,10 @@ func New(opts Options) (*Queue, error) {
 	}, nil
 }
 
-// LeaseTTL is how long a consumer may hold a message before it is redelivered.
+// LeaseTTL is how long a collector may hold a message before it is redelivered.
 func (q *Queue) LeaseTTL() time.Duration { return q.opts.LeaseTTL }
 
-// LogID identifies the underlying log. Consumers send it back with Ack.
+// LogID identifies the underlying log. Collectors send it back with Ack.
 func (q *Queue) LogID() string { return q.id }
 
 // Close wakes every waiting Fetch with ErrClosed and rejects further requests.
@@ -197,7 +197,7 @@ func (q *Queue) notifyLocked() {
 
 // Publish stores msgs durably and returns the offset of the first one. After
 // an error other than wal.ErrFull the messages may or may not be stored, so a
-// retry can create duplicates. Consumers must tolerate that.
+// retry can create duplicates. Collectors must tolerate that.
 func (q *Queue) Publish(ctx context.Context, msgs []Message) (uint64, error) {
 	if err := q.validate(msgs); err != nil {
 		return 0, err
@@ -314,7 +314,7 @@ type pick struct {
 
 // reserve expires old leases and leases up to n messages, all under the lock.
 // Choosing a message and recording its lease happen together, which is what
-// stops two consumers from receiving the same message.
+// stops two collectors from receiving the same message.
 //
 // It also returns a channel that closes when something changes, the time the
 // oldest lease expires (zero if none), and messages that used up their attempts.

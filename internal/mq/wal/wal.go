@@ -24,8 +24,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 var (
@@ -115,7 +116,7 @@ type Log struct {
 	opts Options
 	log  *slog.Logger
 	id   string
-	lock *os.File // held to stop a second process from opening Dir
+	lock *flock.Flock // held to stop a second process from opening Dir
 
 	mu       sync.RWMutex // guards segments, their contents, bytes and closed
 	segments []*segment   // ordered by base; the last one is active
@@ -171,13 +172,13 @@ func Open(opts Options) (_ *Log, err error) {
 // lockDir takes an exclusive lock on the directory, so that two processes cannot
 // write to the same log. The operating system releases it if the process dies.
 func (l *Log) lockDir() error {
-	f, err := os.OpenFile(filepath.Join(l.opts.Dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	l.lock = flock.New(filepath.Join(l.opts.Dir, "lock"))
+	locked, err := l.lock.TryLock()
 	if err != nil {
-		return fmt.Errorf("wal: open lock file: %w", err)
+		return fmt.Errorf("wal: lock %s: %w", l.opts.Dir, err)
 	}
-	l.lock = f
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("wal: %s is in use by another process: %w", l.opts.Dir, err)
+	if !locked {
+		return fmt.Errorf("wal: %s is in use by another process", l.opts.Dir)
 	}
 	return nil
 }
@@ -193,6 +194,11 @@ func (l *Log) recover() error {
 	for _, e := range entries {
 		if base, ok := parseSegmentName(e.Name()); ok {
 			bases = append(bases, base)
+		} else if isTempFile(e.Name()) {
+			// Left by a crash during an atomic write. Harmless, but they add up.
+			if err := os.Remove(filepath.Join(l.opts.Dir, e.Name())); err != nil {
+				return fmt.Errorf("wal: remove leftover file: %w", err)
+			}
 		}
 	}
 	slices.Sort(bases)
@@ -230,7 +236,7 @@ func (l *Log) recover() error {
 // loadID reads the log ID. A log with no segments always gets a new ID, because
 // its offsets restart at 0 and acknowledgements for an earlier log must not match.
 func (l *Log) loadID(empty bool) error {
-	path := filepath.Join(l.opts.Dir, "meta")
+	path := filepath.Join(l.opts.Dir, metaName)
 	if !empty {
 		b, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -612,10 +618,10 @@ func (l *Log) releaseFiles() error {
 		errs = append(errs, s.f.Close())
 	}
 	if l.lock != nil {
-		errs = append(errs, l.lock.Close()) // also releases the lock
+		errs = append(errs, l.lock.Unlock()) // also closes the file
 	}
 	return errors.Join(errs...)
 }
 
 // checkpointPath returns the location of the checkpoint file.
-func (l *Log) checkpointPath() string { return filepath.Join(l.opts.Dir, "acks.ckpt") }
+func (l *Log) checkpointPath() string { return filepath.Join(l.opts.Dir, checkpointName) }

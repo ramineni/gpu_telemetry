@@ -11,7 +11,7 @@
 | Guarantee | Meaning |
 |---|---|
 | Durable | `Publish` succeeds only after the batch is flushed to the broker's disk |
-| At-least-once | A message is redelivered until acknowledged; consumers must tolerate repeats |
+| At-least-once | A message is redelivered until acknowledged; collectors must tolerate repeats |
 | Bounded | Memory, disk and request sizes all have limits |
 | **Not guaranteed** | Ordering, exactly-once, or survival of a lost broker disk |
 
@@ -20,11 +20,11 @@
 ## Structure
 
 ```
-client.Producer --Publish--> +--------------- broker ----------------+
-                             | gRPC server -> Queue  -> WAL -> disk   |
-client.Consumer <--Fetch---- |               (leases)  (segments,     |
-                --Ack------> |                          acks)         |
-                             +----------------------------------------+
+client.StreamerClient --Publish--> +--------------- broker ----------------+
+                                   | gRPC server -> Queue  -> WAL -> disk   |
+client.CollectorClient <--Fetch--- |               (leases)  (segments,     |
+                       --Ack-----> |                          acks)         |
+                                   +----------------------------------------+
 ```
 
 | Package | Responsibility |
@@ -32,7 +32,7 @@ client.Consumer <--Fetch---- |               (leases)  (segments,     |
 | `proto/mq/v1` | API definition and generated code |
 | `internal/mq/wal` | Segment files, flushing, recovery, acknowledgement state |
 | `internal/mq/broker` | Leasing, redelivery, limits, gRPC server |
-| `internal/mq/client` | Producer, Consumer, broker discovery |
+| `internal/mq/client` | StreamerClient, CollectorClient, broker discovery |
 | `cmd/broker` | Configuration, startup, graceful shutdown |
 
 `wal` replaces the empty `internal/mq/log` folder, because a package named `log` would clash with Go's standard library.
@@ -96,9 +96,9 @@ message AckRequest     { string log_id = 1; repeated uint64 offsets = 2; }
 
 - `Fetch` returns expired messages first, then new ones. If there are none, it waits up to `max_wait`.
 - Leases live in memory only. After a restart, every unacknowledged message is ready again.
-- A late `Ack` (after its lease expired) is **accepted**: the consumer did finish the work, and this avoids another redelivery.
+- A late `Ack` (after its lease expired) is **accepted**: the collector did finish the work, and this avoids another redelivery.
 - Total leased messages are capped, so a stalled database cannot grow broker memory.
-- A message is handed out at most 10 times. After that it moves to the broker's dead-letter log instead of being retried again; see [message-queue-leasing.md](message-queue-leasing.md). The collector still moves invalid messages to its own `dead_letters` table and acknowledges them.
+- A message is handed out at most 10 times. After that it moves to the broker's dead-letter log instead of being retried again; see [message-queue-leasing.md](message-queue-leasing.md). The collector handles invalid messages itself: it logs, counts and acknowledges them.
 
 ### Why leases instead of Kafka-style partitions
 
@@ -113,15 +113,15 @@ Outside this exercise, an established queue would normally be the better choice.
 ## 4. Client library
 
 ```go
-func (p *Producer) Publish(ctx context.Context, msgs []Message) error
+func (p *StreamerClient) Publish(ctx context.Context, msgs []Message) error
 
 // Handler returns nil to acknowledge the batch, or an error to leave it for redelivery.
 type Handler func(ctx context.Context, batch []Delivery) error
-func (c *Consumer) Run(ctx context.Context, h Handler) error
+func (c *CollectorClient) Run(ctx context.Context, h Handler) error
 ```
 
-- **Producer:** rotates across brokers. On a retryable failure it sends **the same message IDs** to the next one, with randomised backoff once all have failed, until `ctx` ends.
-- **Consumer:** one fetch loop per broker, so a slow or dead broker does not block the rest. The handler's context expires with the lease. After a handler error it backs off before fetching again.
+- **StreamerClient:** rotates across brokers. On a retryable failure it sends **the same message IDs** to the next one, with randomised backoff once all have failed, until `ctx` ends.
+- **CollectorClient:** one fetch loop per broker, so a slow or dead broker does not block the rest. The handler's context expires with the lease. After a handler error it backs off before fetching again.
 - **Discovery:** a small `Resolver` interface with a fixed list (local, tests) and DNS (Kubernetes), refreshed every 5 seconds.
 
 ## 5. Broker process
@@ -168,7 +168,7 @@ Each milestone includes its tests and an `AI_USAGE.md` entry. It is reviewed, th
 - **`make test`:** everything runs with the race detector. Lease timing uses Go's `testing/synctest` fake clock, so tests don't sleep.
 - **`make coverage`:** target of at least 80% for the hand-written queue packages.
 - **Key cases:** torn writes, damaged older segments, lost checkpoints, failed flushes, late acks, wrong `log_id`, full disk, and draining after full.
-- **Crash test:** run 3 real broker processes with producers and consumers, `kill -9` one repeatedly and restart it. Every successfully published ID must be consumed at least once. This covers process crashes, not power loss.
+- **Crash test:** run 3 real broker processes with streamers and collectors, `kill -9` one repeatedly and restart it. Every successfully published ID must be consumed at least once. This covers process crashes, not power loss.
 - **`make bench`:** target of 25,000 messages/s at 450 bytes on one broker. macOS flushes are slower than on typical Linux servers, so results will state the machine used.
 
 ## Future goals for the queue

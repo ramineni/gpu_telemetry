@@ -294,7 +294,7 @@ sequenceDiagram
 - **Where it goes:** a second disk log (the same `wal` package) in a `dead/` folder beside the main one, with its own limit of 64 MiB. Operators can inspect or replay it by hand. It never delivers to collectors.
 - **If it is full:** the message is dropped, an error is logged and a metric is counted. Letting the dead-letter log block the main queue would be worse.
 - **Visible:** metrics count dead-lettered messages and the log's size. A warning is logged for each.
-- **Different from the collector's dead letters:** the collector's `dead_letters` table holds messages it could read but not parse. The broker's log holds messages that never got acknowledged, for whatever reason.
+- **Different from messages the collector rejects:** the collector logs, counts and acknowledges a message it cannot use, so it never reaches this log. The broker's log holds messages that never got acknowledged, for whatever reason.
 
 **Risk to watch: a database outage must not cause dead-lettering.** If the database is down, a collector that keeps fetching would let leases expire, and every message would reach 10 attempts in about 5 minutes (10 leases of 30 s). That would throw away the buffering the queue exists for. The plan is:
 

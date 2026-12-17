@@ -2,65 +2,60 @@ package observability
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"runtime/debug"
-	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
+	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
+	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/logging"
+	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// GRPCMetrics counts and times gRPC calls.
-type GRPCMetrics struct {
-	requests *prometheus.CounterVec
-	duration *prometheus.HistogramVec
+// NewGRPCMetrics returns the standard grpc_server_* metrics, with buckets that
+// also suit long-polling fetches. The caller registers them.
+func NewGRPCMetrics() *grpcprom.ServerMetrics {
+	return grpcprom.NewServerMetrics(grpcprom.WithServerHandlingTimeHistogram(
+		grpcprom.WithHistogramBuckets([]float64{.001, .005, .01, .05, .1, .5, 1, 5, 10, 20, 30}),
+	))
 }
 
-// NewGRPCMetrics registers call metrics named <namespace>_grpc_* with reg.
-func NewGRPCMetrics(reg prometheus.Registerer, namespace string) *GRPCMetrics {
-	m := &GRPCMetrics{
-		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: namespace + "_grpc_requests_total",
-			Help: "gRPC calls handled, by method and result code.",
-		}, []string{"method", "code"}),
-		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    namespace + "_grpc_request_duration_seconds",
-			Help:    "gRPC call duration. Long-polling fetches are expected to be slow.",
-			Buckets: []float64{.001, .005, .01, .05, .1, .5, 1, 5, 10, 20, 30},
-		}, []string{"method"}),
-	}
-	reg.MustRegister(m.requests, m.duration)
-	return m
+// UnaryInterceptors returns a server option that records metrics, logs failed
+// calls and turns a panic in a handler into an INTERNAL error instead of
+// crashing the process. Recovery is innermost, so panics are also counted.
+func UnaryInterceptors(m *grpcprom.ServerMetrics, log *slog.Logger) grpc.ServerOption {
+	return grpc.ChainUnaryInterceptor(
+		m.UnaryServerInterceptor(),
+		logging.UnaryServerInterceptor(failureLogger(log),
+			logging.WithLogOnEvents(logging.FinishCall), logging.WithLevels(callLevel)),
+		recovery.UnaryServerInterceptor(recovery.WithRecoveryHandlerContext(func(ctx context.Context, p any) error {
+			method, _ := grpc.Method(ctx)
+			log.Error("panic in handler", "method", method, "panic", p, "stack", string(debug.Stack()))
+			return status.Error(codes.Internal, "internal error")
+		})),
+	)
 }
 
-// UnaryInterceptor records metrics, logs failures and turns a panic in a
-// handler into an INTERNAL error instead of crashing the process.
-//
-// Successful calls are not logged: one line per call would drown out
-// everything else at the message rates this system handles.
-func (m *GRPCMetrics) UnaryInterceptor(log *slog.Logger) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-		start := time.Now()
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error("panic in handler", "method", info.FullMethod, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-				resp, err = nil, status.Error(codes.Internal, "internal error")
-			}
-			code := status.Code(err)
-			m.requests.WithLabelValues(info.FullMethod, code.String()).Inc()
-			m.duration.WithLabelValues(info.FullMethod).Observe(time.Since(start).Seconds())
-			switch code {
-			case codes.OK, codes.Canceled, codes.InvalidArgument, codes.FailedPrecondition:
-				// The caller's doing, or routine. Counted above, not logged.
-			case codes.Internal, codes.Unknown, codes.DataLoss:
-				log.Error("call failed", "method", info.FullMethod, "code", code.String(), "error", err)
-			default: // Unavailable, ResourceExhausted, DeadlineExceeded: worth noticing
-				log.Warn("call failed", "method", info.FullMethod, "code", code.String(), "error", err)
-			}
-		}()
-		return handler(ctx, req)
+// callLevel maps a result to a log level. Debug marks routine outcomes and
+// mistakes by the caller, which failureLogger drops.
+func callLevel(code codes.Code) logging.Level {
+	switch code {
+	case codes.OK, codes.Canceled, codes.InvalidArgument, codes.FailedPrecondition:
+		return logging.LevelDebug
+	case codes.Internal, codes.Unknown, codes.DataLoss:
+		return logging.LevelError
+	default: // Unavailable, ResourceExhausted, DeadlineExceeded: worth noticing
+		return logging.LevelWarn
 	}
+}
+
+// failureLogger passes warnings and errors to log. Other calls are only
+// counted: a line for each would drown out everything else.
+func failureLogger(log *slog.Logger) logging.Logger {
+	return logging.LoggerFunc(func(ctx context.Context, level logging.Level, msg string, fields ...any) {
+		if level >= logging.LevelWarn {
+			log.Log(ctx, slog.Level(level), msg, fields...)
+		}
+	})
 }

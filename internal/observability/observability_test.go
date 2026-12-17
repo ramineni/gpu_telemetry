@@ -15,7 +15,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	mqv1 "gputelemetry/proto/mq/v1"
 )
 
 func TestNewLogger(t *testing.T) {
@@ -74,39 +77,77 @@ func counter(t *testing.T, reg *prometheus.Registry, name string, labels map[str
 	return 0
 }
 
-func TestUnaryInterceptor(t *testing.T) {
+// fakeQueue answers Fetch with whatever the test sets.
+type fakeQueue struct {
+	mqv1.UnimplementedQueueServiceServer
+	fetch func() (*mqv1.FetchResponse, error)
+}
+
+func (f *fakeQueue) Fetch(context.Context, *mqv1.FetchRequest) (*mqv1.FetchResponse, error) {
+	return f.fetch()
+}
+
+func TestUnaryInterceptors(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	var logs bytes.Buffer
 	log, _ := NewLogger(&logs, "debug", "json")
-	call := NewGRPCMetrics(reg, "test").UnaryInterceptor(log)
-	info := &grpc.UnaryServerInfo{FullMethod: "/mq.v1.QueueService/Fetch"}
-	invoke := func(h grpc.UnaryHandler) (any, error) { return call(context.Background(), nil, info, h) }
-
-	if resp, err := invoke(func(context.Context, any) (any, error) { return "result", nil }); err != nil || resp != "result" {
-		t.Fatalf("success path returned %v, %v", resp, err)
+	metrics := NewGRPCMetrics()
+	reg.MustRegister(metrics)
+	queue := &fakeQueue{}
+	srv := grpc.NewServer(UnaryInterceptors(metrics, log))
+	mqv1.RegisterQueueServiceServer(srv, queue)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	invoke(func(context.Context, any) (any, error) { return nil, status.Error(codes.InvalidArgument, "bad") })
-	invoke(func(context.Context, any) (any, error) { return nil, status.Error(codes.Unavailable, "down") })
-	invoke(func(context.Context, any) (any, error) { return nil, status.Error(codes.Internal, "oops") })
-	_, err := invoke(func(context.Context, any) (any, error) { panic("boom") })
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("panic became %v, want Internal", err)
+	go srv.Serve(l)
+	defer srv.Stop()
+	conn, err := grpc.NewClient(l.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	for code, want := range map[string]float64{"OK": 1, "InvalidArgument": 1, "Unavailable": 1, "Internal": 2} {
-		got := counter(t, reg, "test_grpc_requests_total", map[string]string{"method": info.FullMethod, "code": code})
-		if got != want {
-			t.Errorf("requests with code %s = %v, want %v", code, got, want)
+	defer conn.Close()
+	call := func(f func() (*mqv1.FetchResponse, error)) (*mqv1.FetchResponse, error) {
+		queue.fetch = f
+		return mqv1.NewQueueServiceClient(conn).Fetch(context.Background(), &mqv1.FetchRequest{})
+	}
+	fail := func(code codes.Code, msg string) {
+		t.Helper()
+		_, err := call(func() (*mqv1.FetchResponse, error) { return nil, status.Error(code, msg) })
+		if status.Code(err) != code {
+			t.Errorf("caller got %v, want %v", err, code)
 		}
 	}
-	if got := counter(t, reg, "test_grpc_request_duration_seconds", nil); got != 5 {
+
+	if resp, err := call(func() (*mqv1.FetchResponse, error) { return &mqv1.FetchResponse{LogId: "L"}, nil }); err != nil || resp.LogId != "L" {
+		t.Fatalf("success path returned %v, %v", resp, err)
+	}
+	fail(codes.InvalidArgument, "bad")
+	if logs.Len() != 0 {
+		t.Errorf("routine outcomes were logged: %s", logs.String())
+	}
+	fail(codes.Unavailable, "down")
+	fail(codes.Internal, "oops")
+	_, err = call(func() (*mqv1.FetchResponse, error) { panic("boom") })
+	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "boom") {
+		t.Fatalf("panic became %v, want Internal without the details", err)
+	}
+	srv.GracefulStop() // the handlers are done, so logs and metrics are final
+
+	for code, want := range map[string]float64{"OK": 1, "InvalidArgument": 1, "Unavailable": 1, "Internal": 2} {
+		got := counter(t, reg, "grpc_server_handled_total", map[string]string{"grpc_method": "Fetch", "grpc_code": code})
+		if got != want {
+			t.Errorf("calls with code %s = %v, want %v", code, got, want)
+		}
+	}
+	if got := counter(t, reg, "grpc_server_handling_seconds", nil); got != 5 {
 		t.Errorf("timed %v calls, want 5", got)
 	}
 	out := logs.String()
-	if strings.Contains(out, "bad") || strings.Contains(out, `"result"`) {
-		t.Errorf("routine outcomes were logged: %s", out)
-	}
-	for _, want := range []string{`"level":"WARN"`, `"msg":"call failed"`, `"panic":"boom"`, `"stack"`} {
+	for _, want := range []string{
+		`"level":"WARN"`, `"grpc.code":"Unavailable"`, `"grpc.method":"Fetch"`, `"level":"ERROR"`,
+		`"panic":"boom"`, `"method":"/mq.v1.QueueService/Fetch"`, `"stack"`,
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %s:\n%s", want, out)
 		}

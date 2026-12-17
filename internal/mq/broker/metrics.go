@@ -25,7 +25,7 @@ func NewCollector(q *Queue, main, dead interface{ Stats() wal.Stats }) *Collecto
 		q: q, main: main, dead: dead,
 		gauges: map[string]*prometheus.Desc{
 			"pending":         desc("pending_messages", "Messages stored and not yet acknowledged."),
-			"leased":          desc("leased_messages", "Messages currently held by a consumer."),
+			"leased":          desc("leased_messages", "Messages currently held by a collector."),
 			"redelivery":      desc("redelivery_messages", "Expired messages waiting to be handed out again."),
 			"quarantined":     desc("quarantined_messages", "Unreadable messages that are skipped but kept on disk."),
 			"disk_bytes":      desc("disk_bytes", "Disk space used by the main log."),

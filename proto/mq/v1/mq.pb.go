@@ -24,7 +24,7 @@ const (
 
 type Message struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Identifies the message so consumers can discard repeats. 1 to 256 bytes.
+	// Identifies the message so collectors can discard repeats. 1 to 256 bytes.
 	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	// Opaque to the broker.
 	Payload       []byte `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`

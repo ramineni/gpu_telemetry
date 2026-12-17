@@ -1,6 +1,6 @@
-# Queue client: Producer and Consumer
+# Queue client: StreamerClient and CollectorClient
 
-Nothing here is implemented yet. This is the design for milestone 4, written for review. Streamers use the **Producer** and collectors use the **Consumer**. Both hide the fact that there are several brokers.
+Implemented in this package (`streamer_client.go`, `collector_client.go`, `resolver.go`, `backoff.go`, `metrics.go`). Streamers use the **StreamerClient** and collectors use the **CollectorClient**. Both hide the fact that there are several brokers.
 
 ## What the client must do
 
@@ -9,10 +9,10 @@ The brokers are independent shards: they never talk to each other, and any broke
 | Need | How |
 |---|---|
 | Find the brokers, and notice when they change | A `Resolver`, re-checked every 5 seconds |
-| Survive a broker dying | Producer retries on another broker with the **same message IDs**. Consumer has one fetch loop per broker, so one dead broker does not stall the rest |
-| Never lose a message the broker accepted | Producer returns success only after a broker confirmed a durable write. Consumer acknowledges only after the handler succeeded |
+| Survive a broker dying | StreamerClient retries on another broker with the **same message IDs**. CollectorClient has one fetch loop per broker, so one dead broker does not stall the rest |
+| Never lose a message the broker accepted | StreamerClient returns success only after a broker confirmed a durable write. CollectorClient acknowledges only after the handler succeeded |
 | Not hammer a struggling system | Jittered exponential backoff everywhere, and brokers that just failed are tried last |
-| Stop cleanly | Producer and Consumer both stop on a context. In-flight work gets a grace period |
+| Stop cleanly | StreamerClient and CollectorClient both stop on a context. In-flight work gets a grace period |
 
 ## Types
 
@@ -36,16 +36,16 @@ type Resolver interface {
 | `Static(addrs...)` | Local runs and tests |
 | `DNS(host, port)` | Kubernetes. `host` is the broker's **headless Service**, which returns one A record per ready broker pod |
 
-- A lookup that **fails or returns nothing keeps the last known list**. A DNS blip must not make a healthy producer believe there are no brokers.
-- A broker that is not ready (starting, shutting down, failed disk) is absent from DNS, so it receives no traffic. A **full** broker stays ready, so consumers keep draining it.
+- A lookup that **fails or returns nothing keeps the last known list**. A DNS blip must not make a healthy streamer believe there are no brokers.
+- A broker that is not ready (starting, shutting down, failed disk) is absent from DNS, so it receives no traffic. A **full** broker stays ready, so collectors keep draining it.
 - Pod IPs change when a broker pod restarts. The 5-second refresh picks up the new address.
 
-## Producer
+## StreamerClient
 
 ```go
-func NewProducer(r Resolver, opts ProducerOptions) (*Producer, error)
-func (p *Producer) Publish(ctx context.Context, msgs []Message) error
-func (p *Producer) Close() error
+func NewStreamerClient(r Resolver, opts StreamerClientOptions) (*StreamerClient, error)
+func (p *StreamerClient) Publish(ctx context.Context, msgs []Message) error
+func (p *StreamerClient) Close() error
 ```
 
 `Publish` is safe to call from many goroutines. It **blocks until the messages are durably stored, or ctx ends**. That is deliberate backpressure: if every broker is full or down, the streamer slows down instead of growing memory. The caller chooses the policy by choosing ctx, for example a timeout after which it drops the batch and counts it.
@@ -55,13 +55,13 @@ func (p *Producer) Close() error
 ```mermaid
 sequenceDiagram
     participant S as Streamer
-    participant P as Producer
+    participant P as Streamer
     participant A as Broker A (down)
     participant B as Broker B
 
     S->>P: Publish(batch)
     Note over P: Splits into chunks within the broker limits, then handles each chunk
-    P->>A: Publish(chunk), 5 s limit
+    P->>A: Publish(chunk), 1 s limit
     A-->>P: UNAVAILABLE
     Note over P: A is marked failed for 2 s
     P->>B: Publish(chunk), same message IDs
@@ -72,36 +72,36 @@ sequenceDiagram
 For each chunk:
 
 1. **Order the brokers.** Healthy brokers first, starting at a rotating position so load spreads evenly. The position starts at a **random** broker, so ten streamers starting together do not all hit the same one first. Brokers marked failed in the last 2 seconds go last.
-2. **Try each in turn**, each attempt limited to 5 seconds, using the same message IDs every time.
+2. **Try each in turn**, each attempt limited to 1 second, using the same message IDs every time.
 3. **Classify the result:**
 
-| Result from broker | Producer does |
+| Result from broker | Streamer does |
 |---|---|
 | OK | Done with this chunk |
-| `INVALID_ARGUMENT` | Return the error at once. Retrying cannot help |
+| `INVALID_ARGUMENT`, `UNIMPLEMENTED`, `UNAUTHENTICATED`, `PERMISSION_DENIED` | Return an error wrapping `ErrInvalid` at once. Retrying cannot help, and `UNIMPLEMENTED` usually means the address is not a broker |
 | `RESOURCE_EXHAUSTED` (full or busy), `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, connection error | Mark that broker failed for 2 seconds, try the next |
 | Caller's ctx cancelled or expired | Return ctx's error |
 
-4. **If every broker failed**, wait with jittered exponential backoff (100 ms doubling to 5 s, picking a random wait between zero and the cap) and go around again, until ctx ends.
+4. **If every broker failed**, wait with jittered exponential backoff (100 ms doubling to 5 s, each wait varied by up to 50 % either way) and go around again, until ctx ends.
 
 ### Why retrying is safe
 
-A timeout does not tell the producer whether the broker stored the batch. Retrying elsewhere may therefore store it twice. That is accepted: the IDs are unchanged, and the collector's database key `(gpu_uuid, ts, message_id)` discards the repeat.
+A timeout does not tell the streamer whether the broker stored the batch. Retrying elsewhere may therefore store it twice. That is accepted: the messages are unchanged, and the collector's database key `(gpu_uuid, ts, metric_name)` discards the repeat.
 
 ### Details
 
 - **Chunking.** A batch over 1,000 messages or 1 MiB is split into chunks. Chunks are published one after another. If ctx ends part way, earlier chunks are stored and `Publish` returns an error naming how many messages were stored. Retrying the whole batch is safe for the same reason as above.
-- **Connections.** One long-lived gRPC connection per broker address, created when the address appears and closed when it disappears. gRPC reconnects with its own backoff. HTTP/2 keepalive pings every 30 seconds detect dead connections.
+- **Connections.** One long-lived gRPC connection per broker address, created when the address appears and closed when it disappears. gRPC's reconnect delay is capped at 5 seconds, instead of its default of two minutes, so a restarted broker is used again quickly. HTTP/2 keepalive pings every 30 seconds detect dead connections. A call on a connection that is down fails at once, which is what makes failover fast.
 - **Validation.** Empty batches and empty or oversized IDs are rejected locally, without a network call.
 - **No ordering.** Two `Publish` calls may land on different brokers, in any order.
 
-## Consumer
+## CollectorClient
 
 ```go
 type Handler func(ctx context.Context, batch []Delivery) error
 
-func NewConsumer(r Resolver, opts ConsumerOptions) (*Consumer, error)
-func (c *Consumer) Run(ctx context.Context, h Handler) error
+func NewCollectorClient(r Resolver, opts CollectorClientOptions) (*CollectorClient, error)
+func (c *CollectorClient) Run(ctx context.Context, h Handler) error
 ```
 
 `Run` blocks until ctx ends, then returns nil. The handler **returns nil to acknowledge the whole batch**, or an error to leave it for redelivery.
@@ -110,7 +110,7 @@ func (c *Consumer) Run(ctx context.Context, h Handler) error
 
 ```mermaid
 sequenceDiagram
-    participant C as Consumer loop for broker A
+    participant C as Collector loop for broker A
     participant G as CanFetch check
     participant A as Broker A
     participant H as Handler
@@ -160,14 +160,14 @@ Why a loop per broker, and not one loop over all of them: a slow or dead broker 
 - **Panics.** A panic in the handler is caught, logged with a stack trace, and treated as an error. It does not take down the collector.
 - **Acknowledgement failures.** Retried up to 3 times with a short backoff on `UNAVAILABLE`. After that the batch is left to be redelivered, which the database tolerates. `FAILED_PRECONDITION` (the broker's log was replaced) drops the acknowledgement at once, because the offsets no longer mean anything.
 - **Handler errors.** The loop waits before its next fetch: 1 second, doubling to 30 seconds while errors continue, with jitter. This stops a failing database from being hit by a tight retry loop.
-- **Empty fetches.** The broker waits up to 20 seconds before answering an empty fetch, so there is no busy loop. If an empty answer comes back suspiciously fast, the loop pauses 100 ms.
-- **Fetch errors.** Jittered backoff, 100 ms doubling to 5 s.
+- **Empty fetches.** The broker waits up to 20 seconds before answering an empty fetch, so there is no busy loop. If an empty answer arrives in under 100 ms, the loop pauses for the rest of those 100 ms.
+- **Fetch errors.** The same backoff as handler errors.
 - **Log replaced.** If a broker's `log_id` changes (its disk was wiped), the loop logs it. Nothing else is needed, since every acknowledgement carries the `log_id` of its own fetch.
 
 ### Protecting against database outages: `CanFetch`
 
 ```go
-ConsumerOptions{ CanFetch: func(ctx context.Context) error { return db.PingContext(ctx) } }
+CollectorClientOptions{ CanFetch: func(ctx context.Context) error { return db.PingContext(ctx) } }
 ```
 
 Called before every fetch. If it returns an error, the loop waits and does not fetch. This matters because a fetched batch uses up one delivery attempt, and after 10 attempts the broker moves a message to its dead-letter log. Without this check, a database outage of a few minutes would dead-letter the backlog the queue exists to hold. The check stops collectors from fetching during an outage, so no attempts are used.
@@ -177,7 +177,7 @@ Called before every fetch. If it returns an error, the loop waits and does not f
 ```mermaid
 sequenceDiagram
     participant Main as Collector main
-    participant C as Consumer
+    participant C as Collector
     participant H as Handler in flight
     participant B as Broker
 
@@ -201,8 +201,8 @@ At most one batch is held per broker: 100 messages by default, about 45 KB. With
 
 | Side | How | Limit |
 |---|---|---|
-| **Producers** | Each `Publish` starts at the next broker in rotation, beginning at a random one | Even by number of batches, not by bytes or broker speed |
-| **Consumers** | Every collector fetches from every broker, so each backlog is drained by all collectors at similar rates | A broker with a bigger backlog is not drained faster |
+| **Streamers** | Each `Publish` starts at the next broker in rotation, beginning at a random one | Even by number of batches, not by bytes or broker speed |
+| **Collectors** | Every collector fetches from every broker, so each backlog is drained by all collectors at similar rates | A broker with a bigger backlog is not drained faster |
 
 What this does not do: pick brokers by measured load or latency. A consistently slower broker keeps its full share until it times out or fails. Picking the better of two random brokers would fix that, but three brokers do not need it.
 
@@ -210,13 +210,13 @@ What this does not do: pick brokers by measured load or latency. A consistently 
 
 | Mechanism | Where | Effect |
 |---|---|---|
-| **In-flight publish limit (new)** | Broker | At most 64 `Publish` calls are handled at once. Beyond that the broker answers `RESOURCE_EXHAUSTED` ("busy") at once and the producer tries another. Each call holds up to 1 MiB while it waits for the single write loop, so this caps that memory at about 64 MiB |
-| Disk limit | Broker | A full broker answers `RESOURCE_EXHAUSTED`. Producers use another and rest it for 2 s |
-| Attempt timeout (5 s) | Producer | A slow broker causes `DEADLINE_EXCEEDED`, so producers fail over and rest it |
+| **In-flight publish limit (new)** | Broker | At most 64 `Publish` calls are handled at once. Beyond that the broker answers `RESOURCE_EXHAUSTED` ("busy") at once and the streamer tries another. Each call holds up to 1 MiB while it waits for the single write loop, so this caps that memory at about 64 MiB |
+| Disk limit | Broker | A full broker answers `RESOURCE_EXHAUSTED`. Streamers use another and rest it for 2 s |
+| Attempt timeout (1 s) | Streamer | A slow broker causes `DEADLINE_EXCEEDED`, so streamers fail over and rest it |
 | Batch limits | Both | 1,000 messages or 1 MiB per batch, 4 MiB per gRPC message |
 | Group commit | Broker | Concurrent publishes share one disk flush. Under load, latency rises but throughput holds |
 | Lease cap (50,000) | Broker | Bounds memory however many messages are leased |
-| Pull-based fetching and long polling | Consumer | Consumers cannot push more than a broker allows, and never busy-loop |
+| Pull-based fetching and long polling | Collector | Collectors cannot push more than a broker allows, and never busy-loop |
 | Jittered backoff | Both | Retries from many clients do not arrive together |
 
 ### How much load there really is
@@ -233,7 +233,7 @@ Pass a Prometheus registry to register these, or pass nil to skip them:
 | `mq_client_publish_attempts_total{result}` | Per-broker attempts, so retries and failovers are visible |
 | `mq_client_publish_duration_seconds` | Time until a publish succeeded, including retries |
 | `mq_client_brokers` | Brokers currently known |
-| `mq_client_batches_total{result}` | Consumer batches: acked, handler_error, ack_failed |
+| `mq_client_batches_total{result}` | Collector batches: acked, handler_error, ack_failed |
 | `mq_client_messages_total` | Messages handed to the handler |
 | `mq_client_fetch_errors_total` | Failed fetches |
 | `mq_client_handler_duration_seconds` | Handler time per batch |
@@ -245,15 +245,15 @@ Logs: warnings for repeated failures, never one line per message.
 | Option | Default |
 |---|---|
 | Broker list refresh | 5 s |
-| Producer attempt timeout | 5 s |
-| Producer backoff | 100 ms to 5 s, jittered |
+| Streamer attempt timeout | 1 s |
+| Streamer backoff | 100 ms to 5 s, jittered |
 | Failed-broker rest time | 2 s |
-| Producer chunk limit | 1,000 messages or 1 MiB (matches the broker) |
+| Streamer chunk limit | 1,000 messages or 1 MiB (matches the broker) |
 | Broker in-flight publish limit | 64 |
-| Consumer batch size | 100 |
+| Collector batch size | 100 |
 | Fetch wait | 20 s |
 | Handler error backoff | 1 s to 30 s, jittered |
-| Ack timeout, retries | 5 s, 3 |
+| Ack timeout, retries | 5 s, 3 (a negative number means no retries) |
 | Shutdown grace period | 10 s |
 | Lease safety margin | 10 % |
 | Keepalive ping | every 30 s |
@@ -270,17 +270,17 @@ Three small changes to milestone 3, so that the client can be correct and the br
 
 Tests use stub brokers that return scripted gRPC codes, plus real in-process brokers on localhost.
 
-**Producer**
+**StreamerClient**
 - Failover: a broker returning `UNAVAILABLE` or `RESOURCE_EXHAUSTED` is skipped, and the retry carries the same IDs
 - `INVALID_ARGUMENT` is returned at once, with no retry
 - A failed broker rests for 2 seconds, then is tried again
 - All brokers down: it backs off, retries, and returns when ctx ends
-- Load spreads across brokers, and the starting broker differs between producers
+- Load spreads across brokers, and the starting broker differs between streamers
 - A broker answering "busy" is skipped like a full one
 - Oversized batches are split, and a partial failure reports how many were stored
 - A DNS failure keeps the last known brokers, and new brokers are picked up
 
-**Consumer**
+**CollectorClient**
 - Handler success acknowledges, with the right `log_id` and offsets
 - Handler error or panic does not acknowledge, and backs off
 - Handler deadline is shorter than the lease
@@ -291,8 +291,8 @@ Tests use stub brokers that return scripted gRPC codes, plus real in-process bro
 - Shutdown lets the handler finish, acknowledges, and returns nil
 
 **Together**
-- Three real brokers, several producers and consumers, one broker stopped and restarted part way: every published ID is consumed at least once, and none is lost
-- Each message goes to one consumer at a time under normal operation
+- Three real brokers, several streamers and collectors, one broker stopped and restarted part way: every published ID is consumed at least once, and none is lost
+- Each message goes to one collector at a time under normal operation
 
 ## Questions for your review
 

@@ -29,7 +29,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // QueueService is the broker's API. Delivery is at-least-once: a message is
-// redelivered until it is acknowledged, so consumers must tolerate repeats.
+// redelivered until it is acknowledged, so collectors must tolerate repeats.
 type QueueServiceClient interface {
 	// Publish durably stores a batch. It returns only after the batch is
 	// flushed to disk. Errors: INVALID_ARGUMENT for an empty or oversized
@@ -90,7 +90,7 @@ func (c *queueServiceClient) Ack(ctx context.Context, in *AckRequest, opts ...gr
 // for forward compatibility.
 //
 // QueueService is the broker's API. Delivery is at-least-once: a message is
-// redelivered until it is acknowledged, so consumers must tolerate repeats.
+// redelivered until it is acknowledged, so collectors must tolerate repeats.
 type QueueServiceServer interface {
 	// Publish durably stores a batch. It returns only after the batch is
 	// flushed to disk. Errors: INVALID_ARGUMENT for an empty or oversized

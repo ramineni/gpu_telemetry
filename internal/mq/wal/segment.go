@@ -12,13 +12,19 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/google/renameio/v2"
 )
 
 // A record on disk is: payload length (4) | CRC-32C (4) | offset (8) | payload.
 // The checksum covers every other byte of the record. Integers are little-endian.
 const headerSize = 16
 
-const segmentSuffix = ".seg"
+const (
+	segmentSuffix  = ".seg"
+	checkpointName = "acks.ckpt" // which records are acknowledged
+	metaName       = "meta"      // the log ID
+)
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
@@ -207,20 +213,17 @@ func syncDir(dir string) error {
 
 // writeFileAtomic replaces path so that a crash leaves the old or new content.
 func writeFileAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
+	dir := filepath.Dir(path)
+	// Keep the temporary file in dir. By default renameio tests whether the
+	// system's temporary directory is usable, which costs extra files per call.
+	if err := renameio.WriteFile(path, data, 0o600, renameio.WithTempDir(dir)); err != nil {
 		return err
 	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
+	return syncDir(dir) // renameio flushes the file but not the rename
+}
+
+// isTempFile reports whether name is a temporary file of writeFileAtomic.
+// renameio names them "." + target name + random digits.
+func isTempFile(name string) bool {
+	return strings.HasPrefix(name, "."+checkpointName) || strings.HasPrefix(name, "."+metaName)
 }
