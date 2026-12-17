@@ -14,7 +14,7 @@ Interview assignment. The folder holds only the brief (PDF) and a sample CSV, so
 
 An AI cluster's GPUs emit a continuous stream of readings (utilisation, temperature, power, memory). Operators need them stored reliably and queryable per GPU and time window.
 
-Writing straight to a database ties producers to its speed and uptime. A queue between them lets each side scale, slow down or fail independently. The brief requires that queue to be custom-built.
+Writing straight to a database ties streamers to its speed and uptime. A queue between them lets each side scale, slow down or fail independently. The brief requires that queue to be custom-built.
 
 ## Goals
 
@@ -33,7 +33,8 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 
 ## Future Goals
 
-- **Flush interval setting** for the broker log: flush every second instead of every batch, trading about a second of messages on a machine crash for lower latency.
+- **Flush interval setting** for the broker log: flush every second instead of every batch, trading about a second of messages on a machine crash for lower latency. See [Performance](#performance).
+- **Drop the oldest messages when every broker is full**, instead of backpressure, so the latest readings are kept. A broker would delete its oldest segment (16 MiB, about 35,000 messages) and count the loss in a metric.
 - **Broker replication**, so messages survive permanent loss of a broker's disk.
 - **Autoscaling on queue backlog** (for example KEDA) instead of CPU.
 - **Highly available PostgreSQL**, or TimescaleDB / ClickHouse at larger volumes.
@@ -89,11 +90,11 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 - A streamer starts sending once its own IP appears in the peer list. If a DNS lookup fails, it keeps the last known list.
 - `kubectl scale` therefore works without restarts. Until every streamer sees the new peer list (DNS caching can take roughly 30 seconds or more), a GPU may be sent twice or skipped. This is simulated data, and the README will say so.
 
-**Storage**
+**Storage** (tables, keys and queries: [docs/database.md](docs/database.md))
 - `gpus`: one row per UUID, upserted by collectors.
-- `telemetry`: primary key `(gpu_uuid, ts, message_id)`, which both removes duplicates and serves the time-ordered query.
-- `dead_letters`: invalid messages, so one bad row never blocks the queue.
-- A scheduled job deletes data past a configurable retention (default 24 hours).
+- `telemetry`: primary key `(gpu_uuid, ts, metric_name)`, which both removes duplicates and serves the time-ordered query.
+- Invalid messages are logged, counted and acknowledged, so one bad message never blocks the queue.
+- An hourly scheduled job deletes readings past a configurable retention (default 24 hours).
 - Default rate is one full CSV pass every 10 seconds, about 21 million rows a day. The interval is configurable.
 
 **API**
@@ -112,6 +113,39 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 | Broker pod dies | Publishing continues elsewhere; its unread messages wait for restart |
 | Broker disk is lost | **Its unread messages are lost** (accepted; see Future Goals) |
 | PostgreSQL is down | Brokers buffer up to their disk limit, then apply backpressure; the API returns 503 |
+
+## Design Considerations
+
+These apply to the message queue. The data is telemetry: one late or missing reading matters little, because the next one follows. We therefore favour **availability over consistency** and **latency over durability**. Where the simpler choice is good enough for now, the faster one is listed under Future Goals.
+
+### Scalability
+
+- **Brokers scale by adding instances.** They are independent and share no state, so there is no data to rebalance. Clients find a new broker through DNS (checked every 5 s, plus DNS caching).
+- **Collectors scale at any time.** They lease messages from every broker, so nothing is reassigned when one joins or leaves.
+- **Headroom:** the peak target is 25,000 messages/s (11 MB/s), about 8,000 per broker across three.
+- **Tradeoffs:**
+  - No ordering per GPU; the API sorts by timestamp.
+  - Before removing a broker, let collectors empty it. Messages it has confirmed but nobody has read exist only on its disk. (A publish that *fails* is not affected: the streamer retries it on another broker.)
+
+### Performance
+
+- **Batching:** messages travel in batches, and publishes that arrive together share one disk flush.
+- **A publish is confirmed after the disk flush.** A typical append takes about 4 ms, which is small next to a reading every 10 s.
+- **Faster option, for later:** confirm first and flush every second. This measured 0.12 ms.
+- **Tradeoff:** we accept about 4 ms per publish for now, and in return a machine crash loses no confirmed messages. The faster option could lose about the last second on that broker.
+
+*Measured on the disk log only: Apple M5, 100-message batches, about 8,000 messages/s. Cloud disks will differ.*
+
+### Availability
+
+- **Any live broker accepts any message.** If one fails, streamers retry on another with the same message IDs. There is no leader election or quorum to wait for.
+- **A failed collector's messages are redelivered** when its 30 s lease expires.
+- **The disk log absorbs database outages:** about 8 hours of backlog at the default rate, but only about 5 minutes at peak.
+- **When every broker is full, backpressure slows the streamers.** Real GPUs do not slow down, so the newest readings are missed until space frees up. Dropping the oldest instead would suit live monitoring better, and is a future goal because it only matters in very long outages.
+- **Tradeoffs:**
+  - Delivery is at-least-once, so duplicates occur; the database key discards them.
+  - Without replication, a failed broker's unread messages wait for its return, and are lost if its disk is lost.
+  - PostgreSQL is a single instance and remains the main single point of failure.
 
 ## Repository layout (in `/Users/vellanki/Documents/code`)
 
@@ -152,5 +186,5 @@ Each step lands with its unit tests and an `AI_USAGE.md` entry. Commits happen o
   1. `GET /api/v1/gpus` returns 247 GPUs.
   2. Telemetry is time-ordered, and the filters include both boundaries.
   3. Scale streamers and collectors 1 → 10 → 2 while data keeps flowing.
-  4. Delete a collector and a broker pod under load; every acknowledged message ID reaches the database exactly once.
+  4. Delete a collector and a broker pod under load; every acknowledged reading is in the database exactly once, matched by GPU, time and metric.
   5. Stop PostgreSQL briefly; the backlog grows, then drains on recovery.

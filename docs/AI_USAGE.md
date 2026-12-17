@@ -84,3 +84,71 @@ The tests use Go's `testing/synctest` fake clock, so a 30-second lease expires i
 - Not covered by tests: `main()` itself and the path where the log disk fails and the broker exits.
 - The in-flight limit test first hung forever. A channel created outside the fake-time bubble is not seen as idle by Go, so the bubble never settled. The AI found it from the goroutine dump and moved the channel inside.
 - The keepalive claim was checked with a throwaway test that holds an idle connection for 35 seconds. With the policy the connection stayed up. With it removed, the connection dropped at about 30 seconds. The test was then deleted, since it is too slow for the regular suite.
+
+## 6. Message queue: client library (`internal/mq/client`)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 27 | "yes" (approving the client design, which started milestone 4) | The Producer, Consumer, resolvers, backoff, metrics and their tests |
+| 28 | "why do we have these implemented , cant we use any library which already defines these , also kubernetes also have these implemneted in api machinery?" | A comparison of the hand-written backoff with `cenkalti/backoff` and the Kubernetes `wait` package. The Kubernetes one was rejected because it brings in several more modules |
+| 29 | "yes, also explore if any of the handwritten functions can be replaced by library calls instead of reinventing the same logic" | A search of all hand-written helpers for library equivalents |
+| 30 | "first let me review what replacements will be applied and where" | A list of eight replacements with locations, behaviour changes and a recommendation for each |
+| 31 | "yes" (apply 1-7, skip 8) | Standard library `cmp.Or` and `slices`, `cenkalti/backoff`, `go-grpc-middleware`, `gofrs/flock`, `renameio` and `testify` in place of hand-written code. `peterbourgon/ff` was skipped: last released in 2023, and it would save about 14 lines |
+
+**Where the AI fell short**
+- The consumer paused 100 ms after *every* empty fetch, although its own comment claimed this cost nothing. Running the tests eight times in a row found it: one test failed intermittently because a fetch cycle took exactly as long as the window it measured. The fix pauses only when the broker answered faster than 100 ms.
+- One deliberate bug (retrying permanent errors) was caught only by a hang, not a clean failure. The test now has a deadline.
+- The first tests passed on the first run, which the AI treated with suspicion. It broke the code in four places on purpose, and every one was caught.
+- The README claimed that only `INVALID_ARGUMENT` was permanent. The code also treats `UNIMPLEMENTED`, `UNAUTHENTICATED` and `PERMISSION_DENIED` that way, and the README was corrected.
+- The AI wrote its own backoff, file lock, atomic file write, gRPC interceptor and test polling without first looking for libraries. Prompts 28 and 29 caught this.
+- After prompt 29 it began replacing code before showing what would change. Prompt 30 stopped it. By then the client tests no longer compiled, and one replacement had added a new hand-written helper (`btoi`), which was later removed.
+- The review list missed a side effect of `renameio`: its temporary files have random names, so each crash during a write could leave one behind. The AI found it while reading the library's source, and the log now removes leftovers when it opens.
+- Two of its deliberate-bug checks on the new code did not compile, so they proved nothing until they were rewritten.
+
+## 7. Message queue: design considerations (`design.md`)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 32 | "in the gpc telemtry pipeline design , capture the tradeoffs with respect to message queue - as its only telemtry metrics data , we can prioritize the availability over consistency, should be scalable horizontally in case we have more data coming in, we can tolerate durability, but prioritze latency . Also we need to build a fault tolerant system. Act as a principle technical architect evaluate the key design choices for this message queue we have to build and identify tradeoffs" | A review of the design and code against these priorities, a latency measurement, and four questions: when to confirm a publish, what to do when brokers are full, replication, and scope |
+| 33 | "isnt there a backpressure to slow the streamers to send data in this case?" (on full brokers) and "capture in design docs only and list the resulting code changes as a seperate milestone for my review. Add these as seeprate section for tradeoff for what prioritized" (on scope). The other two answers were the AI's recommended options: flush every second, and no replication | A documentation-only plan that keeps the existing backpressure |
+| 34 | "Instead of table , can we add section Design Considerations - In that 3 points - Scalability, Performance, Availability - and add relvant data" | The tradeoffs table rewritten as three sections |
+| 35 | "as its GPU data , should we prioritize latest data instead? what is the real time effect if we do that .." | A comparison of backpressure with dropping the oldest messages, which became a Future Goal |
+| 36 | "for this assignment i dont have a external disk as of now, can it be tested ? ir should we add as a following goal and just keep in design, it will make things simpler?" | Advice to keep the current flush before confirming, and leave flushing every second as a Future Goal |
+| 37 | "what does this mean? streamer sent data , but it fails , so it will retry with other broker?" (on messages stranded by removing a broker) | Clearer wording that separates failed publishes from confirmed but unread messages |
+| 38 | "that means disk or OS saving same in this case when saving on laptop" | An explanation of the difference between writing to the operating system and flushing to disk |
+| 39 | "then lets keep the current disk save as well" | Confirmed the decision |
+| 40 | "update these design considerations into design.md file" | The "Design Considerations" section and a new Future Goal in `design.md` |
+| 41 | "yes" (to adding these prompts) | This section |
+
+The latency figures come from a throwaway test of the disk log, run twice and kept outside the repository. A typical append took about 4 ms when flushing first and 0.12 ms when flushing every second.
+
+**Where the AI fell short**
+- It first recommended flushing every second, which would have needed several code changes to be safe. Prompt 36 led to the simpler choice: 4 ms matters little when a reading is taken every 10 seconds.
+- It asked what should happen when brokers are full without making clear that backpressure was already built. Prompt 33 pointed this out.
+- Its first wording, that removing a broker "strands" messages, was unclear and had to be explained after prompt 37.
+
+## 8. Database design (`docs/database.md`)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 42 | "Also , next thing lets elaborate the tables , keys in postgresssql , keeping in mind the API which interacts with database directly" | `docs/database.md`: tables, keys, the API's queries, the collector's writes, retention, and four decisions for review |
+| 43 | "How should readings refer to a GPU? we already have gpu_id + hostname which should be unique? or one row per GPU with 10 metric columns? If we keep one row per GPU , its easier to query for this API -Query Telemetry by GPU ? what is the cost in both cases , if storage is not an issue what is the ideal design Should we keep labels_raw - not required" | A cost comparison of both layouts, and a changed recommendation: use the UUID directly |
+| 44 | "confirm 1 and 2 , keep simpler scheduled deletes for 3" | `docs/database.md` updated: UUID key, one row per metric, hourly deletes |
+| 45 | "why do we need message_id as well we have 2 primary keys already?" | An explanation that GPU and time alone are not unique, and a proposal to use `metric_name` as the third key column |
+| 46 | "do we need dead_letters table , any way if message corrupted it will be there in seg file already?" | An explanation that segment files are deleted once acknowledged, and a proposal to log and count bad messages instead |
+| 47 | "yes, update the docs with both changes" | Both changes applied to the database, design and queue documents |
+| 48 | "how much is batch default" | The defaults: 100 messages per fetch, limit 1,000 messages or 1 MiB; a suggested 100 for the streamer |
+| 49 | "Streamers discover each other through a headless Service and assign each GPU by consistent (rendezvous) hashing. So streamer reads the csv file one row at a time , hash it and use it to decide to which broker to send to?" | A correction: the hash picks the streamer, and brokers are picked by rotation |
+| 50 | "Which streamer sends this GPU's readings? Hash of the GPU's UUID and each streamer's ID; the highest score wins - With this is there a chance only one streamer processing the messages" | A simulation with the real UUIDs showing every streamer gets work |
+| 51 | "when one streamer dies how the other take over?" | An explanation of how survivors recalculate without the dead streamer, with estimated timings |
+| 52 | "ok, what is next milestone now" | The milestone list, with milestone 4 awaiting review |
+| 53 | "instead of producer , consumer , can we use the names for the types , funcs from the project for readablity , like streamer, collector , metrics etc ." | A list of proposed renames for review |
+| 54 | "yes, go ahead" | `Producer` became `StreamerClient` and `Consumer` became `CollectorClient`, with files, tests, metric labels and docs; the producer's attempt timeout default lowered to 1 s; an outdated comment fixed |
+
+The AI profiled the sample CSV before choosing the keys. It has not run the SQL: PostgreSQL is not installed, and its attempt to try the schema in a temporary in-process build was blocked by the tool's permission check. Sizes in the document are estimates.
+
+**Where the AI fell short**
+- It first proposed an internal numeric GPU ID and hourly partitions. Prompts 43 and 44 replaced both with simpler choices.
+- It kept `message_id` in the key and a `dead_letters` table, although neither was needed. Prompts 45 and 46 removed them.
+- Its first answer on rendezvous hashing was easy to misread as choosing the broker. Prompt 49 exposed this.
+- The client was first named after generic queue roles. Prompt 53 asked for the project's own names.
