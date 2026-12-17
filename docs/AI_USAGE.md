@@ -161,6 +161,9 @@ The AI profiled the sample CSV before choosing the keys. It has not run the SQL:
 |---|---|---|
 | 57 | "lets start with milestone 6 . Act as lead developer, follow the recent design for storage and collector, write clean, maintainable and well documented code and interfaces with clear logging and error handling , not to reinvent funcs which are widely used and availble in external libraries , handle error paths and memory management gracefully. Also naming conventions, use which are close/relavant to prject can be easily visualized for this project (like streamer, collector, metrics etc), not some generic names . Store this in claude.md as well , this needs to be followed across the project" | `CLAUDE.md` with the conventions, the `Reading` message, the shared `config` package, the `store` package and its migration, the `collector` package, and the `collector`, `migrate` and `retention` commands |
 | 58 | "yes, go ahead" (to installing PostgreSQL 17 with Homebrew and running a temporary server for the tests) | The PostgreSQL tests ran and passed. Measurements of size, query plans and delete speed, and a shared `storetest` package for tests |
+| 59 | "is this  admin server for prometheus" | An explanation of `/metrics`, `/healthz` and `/readyz`, and why the admin server has its own port |
+| 60 | "why cant we use readiness check here? its a statefulset pod" | An explanation that a readiness probe controls traffic, not fetching, and a correction: the collector is a Deployment |
+| 61 | "approve milestone 6 and commit it" | Milestone 6 committed as `1115bb0` |
 
 **Where the AI fell short**
 - The first collector shutdown code waited for the admin server a second time after it had already stopped, which would have hung. Found by rereading it, before any test ran.
@@ -169,3 +172,16 @@ The AI profiled the sample CSV before choosing the keys. It has not run the SQL:
 - Running it found two mistakes in `docs/database.md`: the size was estimated at 4.5 GB a day and measures 6.6 GB, and the cursor query repeated the start-time condition, which was slower than the row comparison alone and could make PostgreSQL sort the whole range. Both were corrected.
 - One of eight deliberate SQL bugs got through the first PostgreSQL tests (the error path of the GPU save, which valid SQL never reaches). A test with a row the database refuses was added.
 - An earlier attempt to try the schema in a temporary in-process PostgreSQL was blocked, which is why the design was first written without running it.
+
+## 10. Streamer (milestone 7)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 62 | "start milestone 7, the streamer" | `internal/streamer` (recording, ownership, peers, the pass), `cmd/streamer`, `docs/streamer.md`, a shared `mqtest` broker for tests, and `test/system`, the first test of streamers, real brokers, collectors and PostgreSQL together |
+
+**Where the AI fell short**
+- The first version of one test read the fake broker's list without its lock while the streamer wrote it. The race detector caught it; it was a mistake in the test, not in the streamer.
+- The first end-to-end test shared a lock by copying it. `go vet` found it, and the test was restructured.
+- Breaking the code on purpose found three gaps in the first tests: a second outage was not warned about again, an unchanged peer list was not checked to be left alone, and one shortcut for empty passes has no visible effect. The first two got tests.
+- The end-to-end test was checked by making the client report success without sending. The test failed as it should.
+- Nothing yet measures how long it takes for streamers to take over a dead streamer's GPUs; the times in `docs/streamer.md` are estimates.

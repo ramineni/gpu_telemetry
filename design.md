@@ -85,7 +85,7 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 - Storage sits behind a Go interface, leaving room for replication.
 
 **Splitting work between streamers**
-- Streamers discover each other through a headless Service and assign each GPU by consistent (rendezvous) hashing.
+- Streamers discover each other through a headless Service and assign each GPU by consistent (rendezvous) hashing. The hash decides which **streamer** sends a GPU; which **broker** receives a batch is decided separately, by rotation. Details: [docs/streamer.md](docs/streamer.md).
 - **A Deployment is enough; no StatefulSet needed.** Hashing needs only a unique ID per live pod (its IP, from the Downward API) and the current peer list (DNS). Streamers keep no disk state, so a replacement pod can have a new identity. Brokers differ: each must get its own disk back, so they are a StatefulSet.
 - A streamer starts sending once its own IP appears in the peer list. If a DNS lookup fails, it keeps the last known list.
 - `kubectl scale` therefore works without restarts. Until every streamer sees the new peer list (DNS caching can take roughly 30 seconds or more), a GPU may be sent twice or skipped. This is simulated data, and the README will say so.
@@ -152,6 +152,7 @@ These apply to the message queue. The data is telemetry: one late or missing rea
 ```
 cmd/{streamer,broker,collector,gateway}/   entry points
 cmd/{migrate,retention}/                    database setup and the hourly delete
+test/system/                               streamers, brokers, collectors and PostgreSQL together
 proto/mq/v1/                               queue API definition
 proto/telemetry/v1/                        the Reading message that streamers send
 internal/mq/{wal,broker,client}/           custom queue

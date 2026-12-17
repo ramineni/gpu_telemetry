@@ -33,7 +33,7 @@ test: ## Run unit tests with the race detector
 
 test-db: ## Run the tests that need PostgreSQL (set TELEMETRY_TEST_DATABASE_URL)
 	@test -n "$$TELEMETRY_TEST_DATABASE_URL" || { echo "set TELEMETRY_TEST_DATABASE_URL, for example postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable"; exit 1; }
-	go test -race -count=1 ./internal/store/... ./internal/collector/...
+	go test -race -count=1 ./internal/store/... ./internal/collector/... ./cmd/... ./test/...
 
 coverage: ## Run tests and print per-function and total coverage
 	@mkdir -p $(COVER_DIR)
