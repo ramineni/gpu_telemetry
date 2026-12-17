@@ -1,0 +1,7 @@
+apiVersion: v2
+name: gpu-telemetry
+description: Elastic GPU telemetry pipeline. Streamers, a custom message queue (brokers), collectors, PostgreSQL and a REST API gateway.
+type: application
+version: 0.1.0
+# The image tag used when image.tag is not set. "make deploy" sets it explicitly.
+appVersion: dev

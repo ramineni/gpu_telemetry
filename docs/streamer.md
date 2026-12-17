@@ -33,7 +33,7 @@ The ID of a message is `<gpu_uuid>/<metric_name>/<time in microseconds>`. It is 
 |---|---|
 | A broker fails | The client tries another with the same IDs. Nothing is dropped. |
 | Every broker fails, or is slow, for longer than the publish time limit | The batch is **dropped** and counted in `streamer_readings_dropped_total`. The next pass carries fresher readings. One warning is logged when it starts, and one line when it ends. |
-| A streamer dies | Its pod leaves the Service. The others recalculate on their next pass and take its GPUs, which takes up to about 40 s (DNS caching plus the wait for the next pass; an estimate, not yet measured). Readings due in that time are not sent. |
+| A streamer dies | Its pod leaves the Service. The others recalculate on their next pass and take its GPUs, which takes up to one pass plus the few seconds that DNS holds the old list. On a kind cluster with a 10 s interval, after one streamer was deleted the rest and its replacement agreed again, owning all 247 GPUs, after about 11 s (one run, see [deployment.md](deployment.md#measured)). Readings due from its GPUs in that time are not sent. |
 | DNS fails | The last list is kept. A streamer that has never had a list sends nothing. |
 | This streamer is not in the list yet | It sends nothing, and says so once. A pod that has just started appears in DNS after a delay. |
 | Shutdown (SIGTERM) | The pass stops. The batch in flight is not counted as dropped. Nothing is kept on disk, so there is nothing to save. |

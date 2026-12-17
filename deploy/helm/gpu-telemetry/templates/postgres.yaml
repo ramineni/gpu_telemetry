@@ -1,0 +1,116 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $secret := include "gpu-telemetry.secretName" . -}}
+{{- $ctx := dict "root" . "component" "postgres" -}}
+# The first time PostgreSQL starts on an empty disk, it runs this script. It
+# makes one user for each part of the pipeline, with the rights of
+# docs/database.md (Access). The migration then gives each its rights on the
+# tables (migration 00002). It does not run on later starts.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-postgres-init
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+data:
+  10-roles.sh: |
+    #!/bin/sh
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
+    CREATE ROLE telemetry_migrator  LOGIN PASSWORD '$MIGRATE_PASSWORD';
+    CREATE ROLE telemetry_collector LOGIN PASSWORD '$COLLECTOR_PASSWORD';
+    CREATE ROLE telemetry_gateway   LOGIN PASSWORD '$GATEWAY_PASSWORD';
+    CREATE ROLE telemetry_retention LOGIN PASSWORD '$RETENTION_PASSWORD';
+    -- The migrator owns the database, and so the right to create tables in it.
+    ALTER DATABASE "$POSTGRES_DB" OWNER TO telemetry_migrator;
+    SQL
+---
+# Clients reach PostgreSQL by this name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-postgres
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-postgres
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  serviceName: {{ $fullname }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 8 }}
+    spec:
+      {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
+      # PostgreSQL stops cleanly within a few seconds; the rest is for a long checkpoint.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
+        runAsUser: 70     # "postgres" in the alpine image
+        runAsGroup: 70
+        fsGroup: 70       # makes the volume writable for that user
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          env:
+            - { name: POSTGRES_DB, value: telemetry }
+            - { name: POSTGRES_USER, value: postgres }
+            # A subdirectory, because a new volume may hold a lost+found directory.
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            {{- range $env, $key := dict "POSTGRES_PASSWORD" "postgres-password" "MIGRATE_PASSWORD" "migrate-password" "COLLECTOR_PASSWORD" "collector-password" "GATEWAY_PASSWORD" "gateway-password" "RETENTION_PASSWORD" "retention-password" }}
+            - name: {{ $env }}
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: {{ $key }} } }
+            {{- end }}
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "postgres", "-d", "telemetry"] }
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            exec: { command: ["pg_isready", "-U", "postgres", "-d", "telemetry"] }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            # Not read-only: PostgreSQL writes its socket and pid files.
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+      volumes:
+        - name: init
+          configMap:
+            name: {{ $fullname }}-postgres-init
+            defaultMode: 0555
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.postgres.storage.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storage.size }}

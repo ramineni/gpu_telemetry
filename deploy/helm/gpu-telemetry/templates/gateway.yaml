@@ -1,0 +1,70 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $ctx := dict "root" . "component" "gateway" -}}
+# The REST API. Reach it inside the cluster at http://<release>-gateway, or
+# from a laptop with: kubectl port-forward svc/<release>-gateway 8080:80
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "gpu-telemetry.scrapeAnnotations" . | nindent 8 }}
+    spec:
+      {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
+      containers:
+        - name: gateway
+          image: {{ include "gpu-telemetry.image" $ctx }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -database-conns={{ .Values.gateway.databaseConns }}
+            - -query-timeout={{ .Values.gateway.queryTimeout }}
+          env:
+            - name: GATEWAY_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ include "gpu-telemetry.secretName" . }}, key: gateway-url } }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: admin, containerPort: 9100 }
+          {{- include "gpu-telemetry.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          securityContext:
+            {{- include "gpu-telemetry.containerSecurity" . | nindent 12 }}
+{{- if gt (int .Values.gateway.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-gateway
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}
+{{- end }}

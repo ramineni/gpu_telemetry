@@ -1,0 +1,66 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $ctx := dict "root" . "component" "collector" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-collector
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.collector.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "gpu-telemetry.scrapeAnnotations" . | nindent 8 }}
+    spec:
+      {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
+      # A batch in progress may take 10 s to finish (-shutdown-grace), then is acknowledged.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
+      initContainers:
+        # A fetched message that cannot be saved counts as one delivery, and a
+        # broker gives up on a message after ten. Collectors must therefore not
+        # start before the tables exist, or an install would use them up.
+        - name: wait-for-tables
+          image: {{ .Values.postgres.image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until psql "$DATABASE_URL" -qtAc 'SELECT 1 FROM telemetry LIMIT 0' >/dev/null 2>&1; do
+                echo "waiting for the telemetry tables"; sleep 2
+              done
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ include "gpu-telemetry.secretName" . }}, key: collector-url } }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          securityContext:
+            {{- include "gpu-telemetry.containerSecurity" . | nindent 12 }}
+            runAsUser: 70
+      containers:
+        - name: collector
+          image: {{ include "gpu-telemetry.image" $ctx }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -broker-dns={{ $fullname }}-broker
+            - -database-conns={{ .Values.collector.databaseConns }}
+            - -batch-size={{ .Values.collector.batchSize }}
+          env:
+            - name: COLLECTOR_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ include "gpu-telemetry.secretName" . }}, key: collector-url } }
+          ports:
+            - { name: admin, containerPort: 9100 }
+          {{- include "gpu-telemetry.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.collector.resources | nindent 12 }}
+          securityContext:
+            {{- include "gpu-telemetry.containerSecurity" . | nindent 12 }}

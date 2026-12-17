@@ -1,0 +1,67 @@
+# Default settings of the GPU telemetry chart. docs/deployment.md explains each
+# part. values-kind.yaml has smaller settings for a laptop.
+
+image:
+  # Images are <repository>/<component>:<tag>, for example gpu-telemetry/broker:dev.
+  # "make docker-build" builds them.
+  repository: gpu-telemetry
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+postgres:
+  # Used by the PostgreSQL pod and by the pod that waits for the tables.
+  image: postgres:17-alpine
+  storage:
+    size: 20Gi          # a day of readings is about 6.6 GB (docs/database.md)
+    storageClass: ""    # empty means the cluster's default
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { memory: 2Gi }
+
+broker:
+  replicas: 3
+  storage:
+    size: 2Gi           # must be larger than maxBytes plus the dead-letter log (64 MiB)
+    storageClass: ""
+  maxBytes: 1073741824  # disk limit of one broker's message log; publishes are refused beyond it
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 512Mi }
+
+collector:
+  replicas: 2           # 1 to 10; "kubectl scale" works without a restart of anything else
+  databaseConns: 4
+  batchSize: 100
+  resources:
+    requests: { cpu: 100m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+streamer:
+  replicas: 3           # 1 to 10, as above
+  interval: 10s         # one pass over the recording
+  batchSize: 100
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+gateway:
+  replicas: 2
+  databaseConns: 10
+  queryTimeout: 5s
+  resources:
+    requests: { cpu: 100m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+retention:
+  schedule: "5 * * * *"  # every hour, at 5 minutes past
+  keep: 24h              # readings older than this are deleted
+  resources:
+    requests: { cpu: 50m, memory: 32Mi }
+    limits: { memory: 128Mi }
+
+migrate:
+  resources:
+    requests: { cpu: 50m, memory: 32Mi }
+    limits: { memory: 128Mi }

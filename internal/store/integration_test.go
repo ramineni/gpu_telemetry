@@ -359,3 +359,55 @@ func TestReadOnlyConnectionsRefuseWrites(t *testing.T) {
 	require.NoError(t, err, "reading still works")
 	assert.Len(t, page.GPUs, 1)
 }
+
+// Each part of the pipeline can do what it needs and nothing more
+// (docs/database.md, Access). The test acts as each role in turn.
+func TestAccessRolesGetOnlyTheRightsTheyNeed(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	saveGPUs(t, d, "GPU-a")
+
+	// attempt runs sql as role in a transaction that is rolled back, so the
+	// attempts do not affect each other. A refusal is "permission denied".
+	attempt := func(role, sql string) error {
+		conn, err := d.Pool.Acquire(ctx)
+		require.NoError(t, err)
+		defer conn.Release()
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		_, err = tx.Exec(ctx, "SET LOCAL ROLE "+role)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, sql)
+		return err
+	}
+	const (
+		readGPUs      = `SELECT count(*) FROM gpus`
+		readReadings  = `SELECT count(*) FROM telemetry`
+		insertReading = `INSERT INTO telemetry (gpu_uuid, ts, metric_name, value) VALUES ('GPU-a', now(), 'M2', 1)`
+		updateGPU     = `UPDATE gpus SET hostname = 'other'`
+		deleteReading = `DELETE FROM telemetry`
+		deleteGPU     = `DELETE FROM gpus`
+		createTable   = `CREATE TABLE intruder (x int)`
+	)
+	for _, tc := range []struct {
+		role    string
+		allowed []string
+		denied  []string
+	}{
+		{"telemetry_collector", []string{readGPUs, readReadings, insertReading, updateGPU}, []string{deleteReading, deleteGPU, createTable}},
+		{"telemetry_gateway", []string{readGPUs, readReadings}, []string{insertReading, updateGPU, deleteReading, deleteGPU, createTable}},
+		{"telemetry_retention", []string{readGPUs, readReadings, deleteReading}, []string{insertReading, updateGPU, deleteGPU, createTable}},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			for _, sql := range tc.allowed {
+				assert.NoError(t, attempt(tc.role, sql), sql)
+			}
+			for _, sql := range tc.denied {
+				err := attempt(tc.role, sql)
+				require.Error(t, err, sql)
+				assert.Contains(t, err.Error(), "permission denied", sql)
+			}
+		})
+	}
+}

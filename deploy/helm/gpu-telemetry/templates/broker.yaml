@@ -1,0 +1,94 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $ctx := dict "root" . "component" "broker" -}}
+# Clients find every broker through this headless Service: its DNS name
+# answers with the address of each ready broker pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - { name: grpc, port: 9000, targetPort: grpc }
+    - { name: admin, port: 9100, targetPort: admin }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  serviceName: {{ $fullname }}-broker
+  replicas: {{ .Values.broker.replicas }}
+  # Brokers are independent of each other, so there is no need to start them one by one.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "gpu-telemetry.scrapeAnnotations" . | nindent 8 }}
+    spec:
+      {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
+      # The broker may take 25 s to stop (its -shutdown-timeout), then flushes its log.
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
+        fsGroup: 65532   # makes the volume writable for the image's user
+      # Prefer different nodes, so that one node failing does not take every broker.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 14 }}
+      containers:
+        - name: broker
+          image: {{ include "gpu-telemetry.image" $ctx }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -data-dir=/data
+            - -max-bytes={{ int64 .Values.broker.maxBytes }}
+          ports:
+            - { name: grpc, containerPort: 9000 }
+            - { name: admin, containerPort: 9100 }
+          {{- include "gpu-telemetry.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}
+          securityContext:
+            {{- include "gpu-telemetry.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.broker.storage.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.broker.storage.size }}
+---
+# A voluntary disruption, such as draining a node, takes one broker at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}

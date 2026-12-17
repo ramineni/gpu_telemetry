@@ -28,6 +28,11 @@ import (
 // Env is the environment variable that holds the test server's URL.
 const Env = "TELEMETRY_TEST_DATABASE_URL"
 
+// AccessRoles are the database roles that migration 00002 grants rights to.
+// New creates them (without a login), so tests can act as each one with
+// SET ROLE. They are left on the server afterwards, like any role.
+var AccessRoles = []string{"telemetry_collector", "telemetry_gateway", "telemetry_retention"}
+
 // Database is a migrated telemetry database in a schema of its own, removed
 // when the test ends. Tests can run in parallel without seeing each other's rows.
 type Database struct {
@@ -65,6 +70,15 @@ func New(t *testing.T) *Database {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
+	for _, role := range AccessRoles {
+		// Roles belong to the whole server, and tests run in parallel, so
+		// two may create the same one at once.
+		_, err = admin.Exec(ctx, `DO $$ BEGIN CREATE ROLE `+role+` NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`)
+		require.NoError(t, err)
+		// The schema is new, so unlike "public" nobody may use it yet.
+		_, err = admin.Exec(ctx, "GRANT USAGE ON SCHEMA "+schema+" TO "+role)
+		require.NoError(t, err)
+	}
 	require.NoError(t, store.Migrate(ctx, u.String(), slog.New(slog.NewTextHandler(io.Discard, nil))))
 	db, err := store.Open(ctx, store.Options{URL: u.String(), AppName: "storetest"})
 	require.NoError(t, err)

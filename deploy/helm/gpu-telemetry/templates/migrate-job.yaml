@@ -1,0 +1,37 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $ctx := dict "root" . "component" "migrate" -}}
+# Creates or upgrades the tables. It is an ordinary Job, named for the release
+# revision so that each upgrade runs a new one, and not a Helm hook: a hook that
+# ran before the install could not reach the database, which is part of the
+# same release. cmd/migrate waits for the database itself. Collectors wait for
+# the tables (see collector.yaml).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  backoffLimit: 4
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 8 }}
+    spec:
+      {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
+      restartPolicy: OnFailure
+      securityContext:
+        {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "gpu-telemetry.image" $ctx }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["-timeout=5m"]
+          env:
+            - name: MIGRATE_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ include "gpu-telemetry.secretName" . }}, key: migrate-url } }
+          resources:
+            {{- toYaml .Values.migrate.resources | nindent 12 }}
+          securityContext:
+            {{- include "gpu-telemetry.containerSecurity" . | nindent 12 }}

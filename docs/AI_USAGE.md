@@ -201,3 +201,22 @@ The AI profiled the sample CSV before choosing the keys. It has not run the SQL:
 - The first generated OpenAPI document described responses the API never gives: `422` (Huma's default for refused requests, while `design.md` says `400`) and lists that may be `null`. Both were found by reading the generated file, not by a test, and tests were then added so they cannot return.
 - All the new tests passed on the first run. Breaking the code on purpose in 23 places showed that two got through. The gateway's read-only connection setting could be removed unnoticed, because nothing the API does writes. It was moved into a small function with a test. The other was a page that is exactly full: the paging test accepted an extra empty page, so a wrong "there is more" went unnoticed. The test now requires the last page to say nothing follows.
 - The first draft of `docs/api.md` said a full page is about 2 MB. Measured, it is 1.0 MB (a fake database, 10,000 readings). The speed of the HTTP layer under load, and the gateway against a real cluster, are still not measured.
+
+## 12. Docker and Helm (milestone 9)
+
+| # | Prompt (verbatim) | What the AI produced |
+|---|---|---|
+| 68 | "why do we need cmd/migrate" | An explanation of separate database rights, one run per install, and rollout order, with the option to drop it |
+| 69 | "so. its job is to create tables at the start in postgresssql stateful set" | A correction of two points: the Job is separate from the StatefulSet, and it also upgrades the tables |
+| 70 | "start milestone 9, docker and helm" | Asked first, because Docker had only a client and no kind, kubectl or Helm. After the answers (Colima, kind, kubectl and Helm; one Dockerfile with six images): `deploy/docker`, `deploy/helm/gpu-telemetry`, `deploy/kind`, a grants migration, `test/chart`, `docs/deployment.md` |
+
+
+**Where the AI fell short**
+- The chart had never run when it was written. Linting and rendering passed, and the first real install failed: the broker's byte limit came out as `1.073741824e+09` and all three brokers crash-looped. Only a cluster (and now a test) shows that kind of mistake.
+- `helm upgrade` after `kubectl scale` failed with a field-ownership conflict, which the design's promise that `kubectl scale` works had not considered. `make deploy` now passes `--force-conflicts`, and the docs say what it does.
+- The first design of the migration order would have used a Helm hook. Thinking it through showed that a `pre-install` hook cannot reach a database in the same release, and that a `post-install` hook deadlocks with a collector that waits for the tables. A plain Job was used instead, and the reasoning is in `docs/deployment.md`.
+- Breaking the chart on purpose in 14 places, and the grants in 5, found no survivor, but the first version of the replica-count test compared the wrong object (a Service with the same name as a Deployment) and failed for that reason, not for a real fault.
+- A durations-as-nanoseconds log problem (`"took":17000000`) in earlier milestones was seen only in the retention job's log on the cluster; the shared logger now writes durations as text.
+- The takeover time of `docs/streamer.md`, estimated at 40 s, was measured once on the cluster at about 11 s. It is one run on a laptop.
+- Not run: a node failure, a PostgreSQL restart under load, a cloud cluster, and the peak rate. Those belong to milestone 10.
+| 71 | "approve milestone 9 and commit it" | Milestone 9 committed |

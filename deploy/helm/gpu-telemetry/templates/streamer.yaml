@@ -1,0 +1,62 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $ctx := dict "root" . "component" "streamer" -}}
+# Streamers find each other through this headless Service, to share the GPUs
+# between them (docs/streamer.md). Only ready pods are listed, and a streamer
+# is ready as soon as it has loaded its recording.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-streamer
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - { name: admin, port: 9100, targetPort: admin }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-streamer
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.streamer.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "gpu-telemetry.scrapeAnnotations" . | nindent 8 }}
+    spec:
+      {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
+      containers:
+        - name: streamer
+          image: {{ include "gpu-telemetry.image" $ctx }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -recording=/data/recording.csv
+            - -peer-dns={{ $fullname }}-streamer
+            - -broker-dns={{ $fullname }}-broker
+            - -interval={{ .Values.streamer.interval }}
+            - -batch-size={{ .Values.streamer.batchSize }}
+          env:
+            # A streamer's identity is its pod's address, which is also what
+            # the headless Service lists.
+            - name: STREAMER_SELF_ID
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          ports:
+            - { name: admin, containerPort: 9100 }
+          {{- include "gpu-telemetry.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.streamer.resources | nindent 12 }}
+          securityContext:
+            {{- include "gpu-telemetry.containerSecurity" . | nindent 12 }}

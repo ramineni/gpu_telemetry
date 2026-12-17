@@ -1,0 +1,42 @@
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+{{- $ctx := dict "root" . "component" "retention" -}}
+# Deletes readings older than retention.keep, one GPU at a time. Run hourly.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullname }}-retention
+  labels:
+    {{- include "gpu-telemetry.labels" $ctx | nindent 4 }}
+spec:
+  schedule: {{ .Values.retention.schedule | quote }}
+  # Two runs at once would only compete for the same rows.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # cmd/retention stops itself after 10 minutes and the next run continues.
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            {{- include "gpu-telemetry.selectorLabels" $ctx | nindent 12 }}
+        spec:
+          {{- include "gpu-telemetry.pullSecrets" . | nindent 10 }}
+          restartPolicy: Never
+          securityContext:
+            {{- include "gpu-telemetry.podSecurity" . | nindent 12 }}
+          containers:
+            - name: retention
+              image: {{ include "gpu-telemetry.image" $ctx }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args: ["-retention={{ .Values.retention.keep }}"]
+              env:
+                - name: RETENTION_DATABASE_URL
+                  valueFrom: { secretKeyRef: { name: {{ include "gpu-telemetry.secretName" . }}, key: retention-url } }
+              resources:
+                {{- toYaml .Values.retention.resources | nindent 16 }}
+              securityContext:
+                {{- include "gpu-telemetry.containerSecurity" . | nindent 16 }}

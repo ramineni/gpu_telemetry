@@ -1,0 +1,11 @@
+GPU telemetry pipeline "{{ .Release.Name }}" is installed.
+
+Watch it come up:
+  kubectl get pods -l app.kubernetes.io/name=gpu-telemetry --namespace {{ .Release.Namespace }} --watch
+
+Use the API (after the pods are ready):
+  kubectl port-forward svc/{{ include "gpu-telemetry.fullname" . }}-gateway 8080:80 --namespace {{ .Release.Namespace }}
+  curl 'localhost:8080/api/v1/gpus?limit=3'
+
+Scale streamers or collectors (1 to 10) without restarting anything else:
+  kubectl scale deployment/{{ include "gpu-telemetry.fullname" . }}-streamer --replicas=6 --namespace {{ .Release.Namespace }}

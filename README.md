@@ -8,6 +8,17 @@ make test      # unit tests (race detector)
 make coverage  # coverage report
 ```
 
+## Run it on a local cluster
+
+```
+brew install colima kind kubectl helm && colima start --cpu 4 --memory 6   # once
+make kind-up      # three-node kind cluster
+make deploy       # build the images, load them, install the Helm chart, wait until ready
+kubectl port-forward svc/telemetry-gateway 8080:80   # then: curl 'localhost:8080/api/v1/gpus?limit=3'
+```
+
+What is installed, the start-up order, database users, security settings and what was measured: [docs/deployment.md](docs/deployment.md).
+
 ## API
 
 ```

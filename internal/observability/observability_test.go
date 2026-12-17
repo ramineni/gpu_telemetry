@@ -218,3 +218,23 @@ func TestServeAdmin(t *testing.T) {
 		t.Error("serving on a closed listener returned nil")
 	}
 }
+
+func TestLoggerWritesDurationsAsText(t *testing.T) {
+	for _, format := range []string{"json", "text"} {
+		var buf bytes.Buffer
+		l, err := NewLogger(&buf, "info", format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Info("done", "took", 17*time.Millisecond, "retention", 2*time.Hour, "count", 17000000)
+		out := buf.String()
+		for _, want := range []string{"17ms", "2h0m0s", "17000000"} { // the number is not a duration, so it stays
+			if !strings.Contains(out, want) {
+				t.Errorf("%s log %q lacks %q", format, out, want)
+			}
+		}
+		if strings.Contains(out, "7200000000000") {
+			t.Errorf("%s log %q has a duration in nanoseconds", format, out)
+		}
+	}
+}

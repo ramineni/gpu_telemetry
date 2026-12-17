@@ -217,6 +217,8 @@ The key is about two thirds of the size, because the 40-character UUID is in eve
 
 That is about 60 connections, under PostgreSQL's default limit of 100.
 
+**How the rights are given.** Migration `00002_grant_access.sql` grants each role its rights on the two tables, for the roles `telemetry_collector`, `telemetry_gateway` and `telemetry_retention`. It skips a role that does not exist, so a development database with one user still migrates. Whoever sets up the server creates the roles with a login: the Helm chart does it when PostgreSQL first starts ([deployment.md](deployment.md#database-users)), and the rights were checked on a real cluster. A test (`TestAccessRolesGetOnlyTheRightsTheyNeed`) acts as each role and checks what it may and may not do. A new table needs its grants in the migration that creates it.
+
 ## Decisions
 
 | # | Question | Decision | Cost we accept |

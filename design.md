@@ -159,9 +159,9 @@ internal/mq/{wal,broker,client}/           custom queue
 internal/{streamer,collector,api,store}/   component logic, DB access, migrations
 internal/{config,observability}/           shared config, logs, metrics
 data/                                      sample CSV
-deploy/docker/  deploy/helm/               Dockerfile and chart
+deploy/docker/  deploy/helm/  deploy/kind/   Dockerfile, chart, local cluster (docs/deployment.md)
 api/openapi.yaml                           generated spec
-test/system/                               end-to-end tests
+test/system/  test/chart/                end-to-end tests; checks of the chart
 design.md  docs/AI_USAGE.md  README.md  Makefile
 ```
 
@@ -178,7 +178,7 @@ design.md  docs/AI_USAGE.md  README.md  Makefile
 
 Each step lands with its unit tests and an `AI_USAGE.md` entry. Commits happen only with your go-ahead.
 
-**Prerequisite:** Go 1.27.5 is installed. Docker, kind, kubectl and Helm are not, and are needed from step 6 on. I will ask before installing them.
+**Prerequisite:** Go 1.27.5. From step 6 on: a container runtime (Colima), kind, kubectl and Helm, installed with Homebrew after approval.
 
 ## Verification
 

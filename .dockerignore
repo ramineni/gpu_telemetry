@@ -1,0 +1,15 @@
+# Only what the build needs goes into the build context.
+.git
+.gitignore
+.DS_Store
+bin
+coverage
+docs
+design.md
+README.md
+CLAUDE.md
+deploy
+tools
+api
+test
+*.out

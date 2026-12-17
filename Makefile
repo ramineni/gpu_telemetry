@@ -10,7 +10,7 @@ COVER_PKGS = $(shell go list ./... | grep -v /proto/)
 CMDS     := $(notdir $(patsubst %/,%,$(dir $(wildcard cmd/*/main.go))))
 
 .DEFAULT_GOAL := help
-.PHONY: help build fmt vet lint test test-db coverage coverage-html tidy clean proto proto-lint openapi
+.PHONY: help build fmt vet lint test test-db coverage coverage-html tidy clean proto proto-lint openapi docker-build helm-lint helm-template kind-up kind-down kind-load deploy undeploy
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -59,5 +59,41 @@ openapi: ## Regenerate api/openapi.yaml from the Go types (a unit test fails whe
 	@mkdir -p $(BIN_DIR)
 	go run ./cmd/gateway openapi > $(BIN_DIR)/openapi.tmp.yaml
 	mv $(BIN_DIR)/openapi.tmp.yaml api/openapi.yaml
+
+IMAGE_REPO ?= gpu-telemetry
+IMAGE_TAG  ?= dev
+
+docker-build: ## Build one image per component (IMAGE_REPO/<component>:IMAGE_TAG)
+	@for c in $(CMDS); do \
+	  target=runtime; [ $$c = streamer ] && target=streamer; \
+	  echo "image $$c"; \
+	  docker build -q -f deploy/docker/Dockerfile --build-arg COMPONENT=$$c --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) \
+	    --target $$target -t $(IMAGE_REPO)/$$c:$(IMAGE_TAG) . >/dev/null || exit 1; \
+	done
+
+CHART        := deploy/helm/gpu-telemetry
+KIND_CLUSTER ?= gpu-telemetry
+RELEASE      ?= telemetry
+
+helm-lint: ## Check the Helm chart
+	helm lint $(CHART) -f $(CHART)/values-kind.yaml
+
+helm-template: ## Print the Kubernetes objects the chart makes
+	@helm template $(RELEASE) $(CHART) -f $(CHART)/values-kind.yaml --set image.tag=$(IMAGE_TAG)
+
+kind-up: ## Create a local Kubernetes cluster (needs a running Docker, for example Colima)
+	kind create cluster --name $(KIND_CLUSTER) --config deploy/kind/kind-config.yaml
+
+kind-down: ## Delete the local cluster, and with it everything deployed there
+	kind delete cluster --name $(KIND_CLUSTER)
+
+kind-load: docker-build ## Build the images and copy them into the local cluster
+	@for c in $(CMDS); do kind load docker-image --name $(KIND_CLUSTER) $(IMAGE_REPO)/$$c:$(IMAGE_TAG) || exit 1; done
+
+deploy: kind-load ## Install or upgrade the pipeline in the local cluster (replica counts return to those in the chart values)
+	helm upgrade --install $(RELEASE) $(CHART) -f $(CHART)/values-kind.yaml --set image.tag=$(IMAGE_TAG) --wait --wait-for-jobs --timeout 6m --force-conflicts
+
+undeploy: ## Remove the pipeline. Its volumes stay until "make kind-down" or kubectl delete pvc
+	helm uninstall $(RELEASE)
 
 # Added in later steps: bench, docker-build, helm-lint, kind-up, deploy.

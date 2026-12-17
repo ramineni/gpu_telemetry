@@ -1,0 +1,9 @@
+# Smaller settings for a laptop cluster made by "make kind-up".
+postgres:
+  storage:
+    size: 5Gi
+broker:
+  storage:
+    size: 2Gi
+retention:
+  keep: 2h   # about 0.6 GB of readings at the default rate
