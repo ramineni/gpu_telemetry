@@ -109,7 +109,7 @@ The data is telemetry: one late or missing reading matters little because the ne
 | PostgreSQL is down | Collectors stop fetching, brokers hold the backlog on disk (about 8 hours at the default rate), and the API answers 503. When it returns, the backlog drains with the original times |
 | Every broker is full | Publishes are refused; streamers drop and count readings |
 
-## Prerequisites
+## Installation
 
 | For | You need |
 |---|---|
