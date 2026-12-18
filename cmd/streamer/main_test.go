@@ -174,7 +174,7 @@ func TestAloneAStreamerSendsTheWholeRecordingAndStopsCleanly(t *testing.T) {
 	get := func(path string) (int, string) {
 		resp, err := http.Get("http://" + admin + path)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
@@ -219,7 +219,7 @@ func TestRunRefusesToStartWithAMissingOrBrokenRecording(t *testing.T) {
 func TestRunReportsAnAddressThatIsInUse(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	cfg := baseConfig(t, "127.0.0.1:1")
 	cfg.AdminAddr = l.Addr().String()
 	err = run(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)

@@ -412,10 +412,10 @@ func TestFetchWaitsAndWakes(t *testing.T) {
 func TestAttemptLimitMovesMessageToDeadLetterLog(t *testing.T) {
 	run(t, func(o *Options) { o.MaxAttempts = 3 }, func(e *env) {
 		e.publish(0, 2)
-		bad := e.fetch(1) // message 0 is never acknowledged
+		e.fetch(1) // message 0 is never acknowledged
 		for attempt := 2; attempt <= 3; attempt++ {
 			time.Sleep(ttl)
-			bad = e.fetch(1)
+			bad := e.fetch(1)
 			wantOffsets(t, bad, 0)
 			wantAttempts(t, bad, uint32(attempt))
 		}
@@ -449,12 +449,12 @@ func TestFullDeadLetterLogDropsMessage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer main.Close()
+		defer func() { _ = main.Close() }()
 		dead, err := wal.Open(walOptions(filepath.Join(dir, "dead"), 100, 200))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer dead.Close()
+		defer func() { _ = dead.Close() }()
 		for range 2 { // fill the dead-letter log: two 100-byte segments
 			if _, err := dead.Append(context.Background(), [][]byte{make([]byte, 84)}); err != nil {
 				t.Fatal(err)
@@ -472,7 +472,7 @@ func TestFullDeadLetterLogDropsMessage(t *testing.T) {
 			t.Fatal("no delivery")
 		}
 		time.Sleep(ttl)
-		q.Fetch(context.Background(), 1, 0)
+		_, _ = q.Fetch(context.Background(), 1, 0) // only its effect on the stats matters
 		if st := q.Stats(); st.DeadLetterDropped != 1 || st.DeadLettered != 0 || st.Pending != 0 {
 			t.Fatalf("stats = %+v, want the message dropped and acknowledged", st)
 		}
@@ -509,7 +509,7 @@ func TestDamagedMessageIsSkippedAndKept(t *testing.T) {
 		if _, err := f.WriteAt([]byte{0xff}, recordSize+16+4); err != nil { // payload of message 1
 			t.Fatal(err)
 		}
-		f.Close()
+		_ = f.Close()
 
 		ds := e.fetch(10)
 		wantOffsets(t, ds, 0, 2)
@@ -658,12 +658,12 @@ func TestFullLogRejectsPublish(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer main.Close()
+		defer func() { _ = main.Close() }()
 		dead, err := wal.Open(walOptions(filepath.Join(dir, "dead"), 1<<20, 1<<30))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer dead.Close()
+		defer func() { _ = dead.Close() }()
 		q, err := New(Options{Log: main, DeadLetter: dead, Logger: quiet})
 		if err != nil {
 			t.Fatal(err)

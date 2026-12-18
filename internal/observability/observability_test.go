@@ -100,13 +100,13 @@ func TestUnaryInterceptors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go srv.Serve(l)
+	go func() { _ = srv.Serve(l) }()
 	defer srv.Stop()
 	conn, err := grpc.NewClient(l.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	call := func(f func() (*mqv1.FetchResponse, error)) (*mqv1.FetchResponse, error) {
 		queue.fetch = f
 		return mqv1.NewQueueServiceClient(conn).Fetch(context.Background(), &mqv1.FetchRequest{})
@@ -165,7 +165,7 @@ func TestAdminHandler(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
@@ -200,7 +200,7 @@ func TestServeAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	cancel()
 	select {
 	case err := <-done:
@@ -213,7 +213,7 @@ func TestServeAdmin(t *testing.T) {
 
 	// A listener that fails is reported, not swallowed.
 	bad, _ := net.Listen("tcp", "127.0.0.1:0")
-	bad.Close()
+	_ = bad.Close()
 	if err := ServeAdmin(context.Background(), bad, http.NewServeMux()); err == nil {
 		t.Error("serving on a closed listener returned nil")
 	}

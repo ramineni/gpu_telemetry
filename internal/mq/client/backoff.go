@@ -11,12 +11,12 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-// newBackoff returns an exponential backoff that doubles from min up to max,
+// newBackoff returns an exponential backoff that doubles from minWait up to maxWait,
 // with 50% random jitter either way so that clients which failed together do
-// not retry together. Waits can therefore reach 1.5 times max.
-func newBackoff(min, max time.Duration) *backoff.ExponentialBackOff {
+// not retry together. Waits can therefore reach 1.5 times maxWait.
+func newBackoff(minWait, maxWait time.Duration) *backoff.ExponentialBackOff {
 	b := backoff.NewExponentialBackOff()
-	b.InitialInterval, b.MaxInterval, b.Multiplier = min, max, 2
+	b.InitialInterval, b.MaxInterval, b.Multiplier = minWait, maxWait, 2
 	b.Reset()
 	return b
 }

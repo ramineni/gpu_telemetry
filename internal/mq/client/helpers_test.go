@@ -116,7 +116,7 @@ func startStub(t *testing.T, s *stub) string {
 	}
 	srv := grpc.NewServer()
 	mqv1.RegisterQueueServiceServer(srv, s)
-	go srv.Serve(l)
+	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(srv.Stop)
 	return l.Addr().String()
 }
@@ -179,7 +179,7 @@ func fastStreamerClient(t *testing.T, r Resolver, mod ...func(*StreamerClientOpt
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.Close() })
+	t.Cleanup(func() { _ = p.Close() })
 	return p
 }
 

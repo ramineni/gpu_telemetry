@@ -137,7 +137,7 @@ func (in *instance) client(t *testing.T) mqv1.QueueServiceClient {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
+	t.Cleanup(func() { _ = conn.Close() })
 	return mqv1.NewQueueServiceClient(conn)
 }
 
@@ -147,7 +147,7 @@ func httpGet(t *testing.T, url string) (int, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
 }
@@ -239,7 +239,8 @@ func TestBrokerServesSurvivesRestartAndShutsDownCleanly(t *testing.T) {
 	if err := <-waiting; status.Code(err) != codes.Unavailable {
 		t.Errorf("the waiting fetch ended with %v, want Unavailable", err)
 	}
-	if _, err := http.Get("http://" + b.adminAddr + "/healthz"); err == nil {
+	if resp, err := http.Get("http://" + b.adminAddr + "/healthz"); err == nil {
+		_ = resp.Body.Close()
 		t.Error("admin server still answering after shutdown")
 	}
 }

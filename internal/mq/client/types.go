@@ -41,8 +41,8 @@ const (
 // Timing defaults shared by the StreamerClient and CollectorClient.
 const (
 	defaultRefresh     = 5 * time.Second
-	defaultBackoffMin  = 100 * time.Millisecond
-	defaultBackoffMax  = 5 * time.Second
+	defaultMinBackoff  = 100 * time.Millisecond
+	defaultMaxBackoff  = 5 * time.Second
 	resolveTimeout     = 5 * time.Second
 	keepaliveInterval  = 30 * time.Second
 	keepaliveTimeout   = 10 * time.Second

@@ -37,7 +37,7 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			panic(err)
 		}
-		defer os.RemoveAll(dir)
+		defer func() { _ = os.RemoveAll(dir) }()
 		build := exec.Command("go", "build", "-o", dir, "../../cmd/...")
 		if out, err := build.CombinedOutput(); err != nil {
 			panic("build binaries: " + err.Error() + "\n" + string(out))

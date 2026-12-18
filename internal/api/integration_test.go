@@ -49,7 +49,7 @@ func fetch(t *testing.T, srv *httptest.Server, path string, into any) int {
 	t.Helper()
 	resp, err := http.Get(srv.URL + path)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if into != nil && resp.StatusCode == http.StatusOK {
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(into))
 	}

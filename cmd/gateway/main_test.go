@@ -101,7 +101,7 @@ func status(t *testing.T, url string) int {
 	t.Helper()
 	resp, err := http.Get(url)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode
 }
@@ -139,7 +139,7 @@ func TestGatewayServesTheDatabaseAndStopsCleanly(t *testing.T) {
 func TestGatewayRefusesToStartWhenAnAddressIsTaken(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 
 	cfg := Config{DatabaseURL: "postgres://u:p@127.0.0.1:1/x", ListenAddr: l.Addr().String(), AdminAddr: "127.0.0.1:0",
 		DatabaseConns: 1, QueryTimeout: time.Second, ShutdownGrace: time.Second}

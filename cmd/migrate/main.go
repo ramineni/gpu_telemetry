@@ -64,9 +64,10 @@ func main() {
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, cfg, logger); err != nil {
-		logger.Error("migration failed", "error", err)
+	runErr := run(ctx, cfg, logger)
+	stop() // not deferred: os.Exit below would skip it
+	if runErr != nil {
+		logger.Error("migration failed", "error", runErr)
 		os.Exit(1)
 	}
 }

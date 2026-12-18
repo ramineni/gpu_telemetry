@@ -57,7 +57,7 @@ func newPipeline(t *testing.T, brokers int) *pipeline {
 	require.NotEmpty(t, files)
 	f, err := os.Open(files[0])
 	require.NoError(t, err)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	p.rec, err = streamer.LoadRecording(f)
 	require.NoError(t, err)
 	return p
@@ -237,7 +237,7 @@ func TestTheAPIServesWhatTheStreamersSent(t *testing.T) {
 		t.Helper()
 		resp, err := http.Get(srv.URL + path)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		require.Equal(t, http.StatusOK, resp.StatusCode, path)
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(into))
 	}

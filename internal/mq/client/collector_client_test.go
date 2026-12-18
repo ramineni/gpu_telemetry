@@ -233,7 +233,7 @@ func TestCollectorClientFollowsTheBrokerSet(t *testing.T) {
 
 func TestCollectorClientAcknowledgementFailures(t *testing.T) {
 	// The same batch each time, so the loop moves on to the next fetch either way.
-	oneBatch := func(ctx context.Context, req *mqv1.FetchRequest) (*mqv1.FetchResponse, error) {
+	oneBatch := func(_ context.Context, _ *mqv1.FetchRequest) (*mqv1.FetchResponse, error) {
 		return batchOf("L", 10*time.Second, 1), nil
 	}
 	script := func(codes ...codes.Code) (*stub, *atomic.Int64) {
@@ -297,8 +297,8 @@ func TestCollectorClientShutdownLetsTheHandlerFinish(t *testing.T) {
 	<-started
 	r.cancel()
 	select {
-	case <-r.done:
-		t.Fatal("Run returned while a handler was still working")
+	case err := <-r.done:
+		t.Fatalf("Run returned (%v) while a handler was still working", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 	close(release)
@@ -338,7 +338,9 @@ func TestCollectorClientShutdownCancelsHandlersAfterTheGracePeriod(t *testing.T)
 	if took := time.Since(begin); took < 100*time.Millisecond {
 		t.Errorf("handler cancelled after %v, before the grace period", took)
 	}
-	<-r.done
+	if err := <-r.done; err != nil {
+		t.Fatal(err)
+	}
 	r.done <- nil
 	if s.acks.Load() != 0 {
 		t.Error("a cancelled batch was acknowledged")

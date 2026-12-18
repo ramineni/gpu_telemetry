@@ -42,7 +42,7 @@ func startServer(t *testing.T, mainLog wal.Options) (mqv1.QueueServiceClient, *Q
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	mqv1.RegisterQueueServiceServer(srv, NewServer(q))
-	go srv.Serve(lis)
+	go func() { _ = srv.Serve(lis) }()
 	conn, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -50,11 +50,11 @@ func startServer(t *testing.T, mainLog wal.Options) (mqv1.QueueServiceClient, *Q
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		conn.Close()
+		_ = conn.Close()
 		srv.Stop()
 		q.Close()
-		main.Close()
-		dead.Close()
+		_ = main.Close()
+		_ = dead.Close()
 	})
 	return mqv1.NewQueueServiceClient(conn), q
 }
@@ -117,7 +117,7 @@ func TestServerFetchWaitsForPublish(t *testing.T) {
 	c, _ := startServer(t, wal.Options{})
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		c.Publish(context.Background(), &mqv1.PublishRequest{Messages: msgs("late")})
+		_, _ = c.Publish(context.Background(), &mqv1.PublishRequest{Messages: msgs("late")})
 	}()
 	start := time.Now()
 	got, err := c.Fetch(context.Background(), &mqv1.FetchRequest{MaxWait: durationpb.New(10 * time.Second)})

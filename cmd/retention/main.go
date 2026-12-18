@@ -66,9 +66,10 @@ func main() {
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, cfg, logger, time.Now()); err != nil {
-		logger.Error("retention run failed", "error", err)
+	runErr := run(ctx, cfg, logger, time.Now())
+	stop() // not deferred: os.Exit below would skip it
+	if runErr != nil {
+		logger.Error("retention run failed", "error", runErr)
 		os.Exit(1)
 	}
 }

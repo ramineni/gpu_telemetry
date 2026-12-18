@@ -36,7 +36,7 @@ func TestNoCursorMeansTheStart(t *testing.T) {
 }
 
 func TestBadCursorsAreRefused(t *testing.T) {
-	enc := func(s string) string { return encodeGPUCursor(s) } // any text, encoded the same way
+	enc := encodeGPUCursor // any text, encoded the same way
 	for name, c := range map[string]string{
 		"not base64":         "!!!",
 		"no separator":       enc("1234"),

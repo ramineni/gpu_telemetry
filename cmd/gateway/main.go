@@ -46,9 +46,10 @@ func main() {
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, cfg, logger, nil); err != nil {
-		logger.Error("gateway stopped with an error", "error", err)
+	runErr := run(ctx, cfg, logger, nil)
+	stop() // not deferred: os.Exit below would skip it
+	if runErr != nil {
+		logger.Error("gateway stopped with an error", "error", runErr)
 		os.Exit(1)
 	}
 }

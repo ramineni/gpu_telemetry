@@ -36,8 +36,8 @@ type StreamerClientOptions struct {
 
 func (o *StreamerClientOptions) setDefaults() error {
 	o.AttemptTimeout = cmp.Or(o.AttemptTimeout, time.Second)
-	o.BackoffMin = cmp.Or(o.BackoffMin, defaultBackoffMin)
-	o.BackoffMax = cmp.Or(o.BackoffMax, defaultBackoffMax)
+	o.BackoffMin = cmp.Or(o.BackoffMin, defaultMinBackoff)
+	o.BackoffMax = cmp.Or(o.BackoffMax, defaultMaxBackoff)
 	o.Cooldown = cmp.Or(o.Cooldown, 2*time.Second)
 	o.RefreshInterval = cmp.Or(o.RefreshInterval, defaultRefresh)
 	o.MaxBatchMessages = cmp.Or(o.MaxBatchMessages, 1000)
@@ -290,7 +290,7 @@ func (p *StreamerClient) stopped(ctx context.Context, last error) error {
 	}
 	if err := ctx.Err(); err != nil {
 		if last != nil {
-			return fmt.Errorf("%w (last broker error: %v)", err, last)
+			return fmt.Errorf("%w (last broker error: %w)", err, last)
 		}
 		return err
 	}

@@ -139,7 +139,7 @@ func TestRunWithoutADatabaseStartsReportsNotReadyAndStopsCleanly(t *testing.T) {
 		t.Helper()
 		resp, err := http.Get("http://" + admin + path)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}

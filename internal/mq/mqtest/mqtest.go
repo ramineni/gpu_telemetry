@@ -3,13 +3,13 @@
 package mqtest
 
 import (
+	"log/slog"
 	"net"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
-	"log/slog"
 
 	"gputelemetry/internal/mq/broker"
 	"gputelemetry/internal/mq/wal"

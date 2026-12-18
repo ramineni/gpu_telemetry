@@ -24,7 +24,7 @@ func TestLoadRecordingReadsTheSampleFile(t *testing.T) {
 	require.NotEmpty(t, files, "the sample recording is part of the repository")
 	f, err := os.Open(files[0])
 	require.NoError(t, err)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	rec, err := LoadRecording(f)
 	require.NoError(t, err)

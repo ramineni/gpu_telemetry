@@ -335,7 +335,7 @@ func TestStreamerClientMetrics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p.Publish(context.Background(), nil)
+	_ = p.Publish(context.Background(), nil)
 	if got := testutil.ToFloat64(m.publishes.WithLabelValues("ok")); got != 4 {
 		t.Errorf("ok publishes = %v, want 4", got)
 	}

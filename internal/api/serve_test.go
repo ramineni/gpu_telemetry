@@ -41,7 +41,7 @@ func TestServeLetsARequestInProgressFinishWhenShutdownIsAsked(t *testing.T) {
 			body <- err.Error()
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
 		body <- string(b)
 	}()
@@ -67,7 +67,11 @@ func TestServeGivesUpOnARequestThatOutlastsTheGrace(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- Serve(ctx, l, h, 50*time.Millisecond) }()
-	go func() { _, _ = http.Get("http://" + l.Addr().String()) }()
+	go func() {
+		if resp, err := http.Get("http://" + l.Addr().String()); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
 	<-started
 	stop()
 	assert.ErrorIs(t, <-served, context.DeadlineExceeded)

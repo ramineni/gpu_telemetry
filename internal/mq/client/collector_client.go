@@ -183,7 +183,9 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 		c.log.Error("could not connect to broker", "broker", addr, "error", err)
 		return
 	}
-	defer conn.Close()
+	// A connection we have finished with can fail to close only if it is already
+	// closed; there is nothing to retry, so the error is dropped.
+	defer func() { _ = conn.Close() }()
 	client := mqv1.NewQueueServiceClient(conn)
 	log := c.log.With("broker", addr)
 	failures := &streak{log: log, what: "fetching"}
@@ -195,7 +197,7 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 			if err := gate(ctx); err != nil {
 				if ctx.Err() == nil {
 					log.Warn("not fetching: downstream is not ready", "error", err)
-					pause(ctx, nil, bo)
+					_ = pause(ctx, nil, bo) // fails only when ctx ends; the loop condition then stops
 				}
 				continue
 			}
@@ -209,7 +211,7 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 			}
 			c.opts.Metrics.fetchError()
 			failures.fail(err)
-			pause(ctx, nil, bo)
+			_ = pause(ctx, nil, bo) // as above
 			continue
 		}
 		failures.ok()
@@ -221,7 +223,7 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 			// A broker that waited has already slowed us down. Pause only if the
 			// answer came back too fast, so that we cannot spin.
 			if d := emptyPause - time.Since(started); d > 0 {
-				sleep(ctx, nil, d)
+				_ = sleep(ctx, nil, d) // as above
 			}
 			continue
 		}
@@ -229,7 +231,7 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 		if c.handleAndAck(ctx, handlerCtx, client, log, resp, h) {
 			bo.Reset()
 		} else {
-			pause(ctx, nil, bo)
+			_ = pause(ctx, nil, bo) // as above
 		}
 	}
 }

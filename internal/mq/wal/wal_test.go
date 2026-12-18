@@ -265,7 +265,7 @@ func TestOpenRemovesLeftoverTempFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.File.Close()
+	_ = f.File.Close()
 	other := filepath.Join(o.Dir, ".keep") // not ours
 	if err := os.WriteFile(other, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -582,7 +582,7 @@ func BenchmarkAppend(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	batch := make([][]byte, 100)
 	for i := range batch {
 		batch[i] = make([]byte, 450)
