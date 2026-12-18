@@ -381,7 +381,7 @@ kubectl scale deployment/telemetry-streamer --replicas=6
 
 After about 15 seconds each streamer lists 6 peers, and the `owned_gpus` of all six add up to 247 (use the loop from step 5). Then back down: `--replicas=1` (one streamer owns all 247), then `--replicas=10`. Collectors the same: `kubectl scale deployment/telemetry-collector --replicas=1` and `--replicas=10`. `make deploy` sets the counts back to the chart's values; to scale for good, use `--set streamer.replicas=6` with `helm upgrade`.
 
-**Expect:** the per-minute count stays 14,820, apart from a short time (about 10 to 15 seconds) around a change when a GPU may be sent twice or skipped, which is accepted for this data (`docs/design.md`).
+**Expect:** no minute below 14,820. In the minute or two around a streamer change the count is higher, because some GPUs are sent by two streamers for a short time (`docs/streamer.md`); removed streamers stay `Terminating` for 40 s while they drain.
 
 ### Kill a streamer
 

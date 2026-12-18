@@ -82,7 +82,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(admi
 		}
 	}()
 	s, err := streamer.New(rec, peers, queue, streamer.Options{
-		SelfID: selfID, Interval: cfg.Interval, BatchSize: cfg.BatchSize, PublishTimeout: cfg.PublishTimeout,
+		SelfID: selfID, Interval: cfg.Interval, BatchSize: cfg.BatchSize, PublishTimeout: cfg.PublishTimeout, HandoffPasses: cfg.HandoffPasses,
 		Logger: logger, Metrics: streamer.NewMetrics(reg, len(rec.GPUs)),
 	})
 	if err != nil {

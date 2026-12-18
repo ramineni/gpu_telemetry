@@ -33,15 +33,16 @@ The ID of a message is `<gpu_uuid>/<metric_name>/<time in microseconds>`. It is 
 |---|---|
 | A broker fails | The client tries another with the same IDs. Nothing is dropped. |
 | Every broker fails, or is slow, for longer than the publish time limit | The batch is **dropped** and counted in `streamer_readings_dropped_total`. The next pass carries fresher readings. One warning is logged when it starts, and one line when it ends. |
-| A streamer dies | Its pod leaves the Service. The others recalculate on their next pass and take its GPUs, which takes up to one pass plus the few seconds that DNS holds the old list. On a kind cluster with a 10 s interval, after one streamer was deleted the rest and its replacement agreed again, owning all 247 GPUs, after about 11 s (one run, see [deployment.md](deployment.md#measured)). Readings due from its GPUs in that time are not sent. |
+| A streamer crashes | Its pod leaves the Service. The others recalculate on their next pass and take its GPUs, which takes up to one pass plus the few seconds that DNS holds the old list. On a kind cluster with a 10 s interval, after one streamer was deleted the rest and its replacement agreed again, owning all 247 GPUs, after about 11 s (one run, see [deployment.md](deployment.md#measured)). Readings due from its GPUs in that time are not sent. |
 | DNS fails | The last list is kept. A streamer that has never had a list sends nothing. |
-| This streamer is not in the list yet | It sends nothing, and says so once. A pod that has just started appears in DNS after a delay. |
+| DNS does not list this streamer yet | It counts itself in and sends its share. A pod that has just started appears in DNS after a delay. |
+| A streamer is removed (scale down, rolling update) | It keeps sending its GPUs during a 40 s drain (preStop sleep) while the others see it gone, then stops. No GPU goes unsent ([below](#no-gaps-during-planned-scaling)). |
 | Shutdown (SIGTERM) | The pass stops. The batch in flight is not counted as dropped. Nothing is kept on disk, so there is nothing to save. |
 | The recording is wrong | The streamer refuses to start and names the line. The file is part of the image, so this is a mistake in the build. |
 
 **Why drop and not queue up.** The data is live. A streamer that was blocked for a minute would send a minute of old readings later, on top of the new ones. Dropping keeps the database current. It matches the choice of availability and latency over completeness in `design.md`.
 
-**During a change in the number of streamers** a GPU may be sent twice or skipped for up to the DNS delay, because streamers see the new list at different times. This is simulated data.
+**During a change in the number of streamers** no GPU is skipped, but for about a minute some are sent by two streamers, because streamers see the new list at different times ([below](#no-gaps-during-planned-scaling)).
 
 **Readiness.** A streamer is ready as soon as the recording is loaded, not when it appears in the peer list. The headless Service lists only ready pods, so a streamer that waited for the list would never get into it.
 
@@ -58,6 +59,7 @@ Each is a flag, and can also be an environment variable: `STREAMER_` plus the fl
 | `-interval` | 10 s | Time between passes |
 | `-batch-size` | 100 | Readings per publish |
 | `-publish-timeout` | 5 s | Give up on a batch after this long |
+| `-handoff-passes` | 1 | Passes to keep sending the GPUs given away after the list changes. 0 turns the overlap off |
 | `-admin-addr` | `:9100` | `/healthz`, `/readyz`, `/metrics` |
 
 ## Metrics
@@ -69,6 +71,7 @@ Each is a flag, and can also be an environment variable: `STREAMER_` plus the fl
 | `streamer_pass_duration_seconds` | Time to send one pass |
 | `streamer_pass_overruns_total` | Passes longer than the interval |
 | `streamer_peers` | Streamers in the last list |
+| `streamer_handoff_gpus` | GPUs still sent only because they were given away at the last change. 0 when nothing is changing |
 | `streamer_owned_gpus`, `streamer_recorded_gpus` | GPUs this streamer sends, and all GPUs. The owned counts of all streamers should add up to the recorded count: more means duplicates, fewer means skipped GPUs |
 
 ## Where the code is
@@ -81,3 +84,48 @@ Each is a flag, and can also be an environment variable: `STREAMER_` plus the fl
 | The pass | `internal/streamer/streamer.go` |
 | Flags and wiring | `cmd/streamer` |
 | Streamers, brokers, collectors and PostgreSQL together | `test/system` |
+
+## No gaps during planned scaling
+
+When streamers are added or removed, no GPU went unsent in the measured runs; for a short time some GPUs are sent by two streamers instead. **Evidence.** The first scaling test showed a minute with 13,230 readings instead of 14,820, which looked like skipped GPUs; a per-GPU check showed it was not (a scale-up, and the minute count moves with the start phase of the streamers). The old code was then run through the full sequence 3 → 6 → 1 → 10 → 3 on kind, and it did lose readings when streamers were removed: 85 GPUs missed one pass going from 6 streamers to 1, and 53 going from 10 to 3 (1,380 readings; no loss going up). The same sequence with these changes had no GPU wait more than 15 s at any overlap from 0 to 3 ([testing_results.md](../testing_results.md#9-handoff-and-drain-measured)). One run per setting, and the old code lost nothing in an earlier, shorter run, so the loss depends on timing; a streamer that crashes (no drain) is not covered.
+
+### Why there was a gap
+
+Streamers learn the peer list from DNS, each on its own pass, and CoreDNS caches answers for up to 30 s (`cache 30` in the cluster's Corefile). So for a while they disagree about the list. On scale up, an existing streamer let go of GPUs before the new streamer sent them, and a new streamer sent nothing until DNS listed it. On scale down, Kubernetes takes the leaving pod out of the Service and sends it SIGTERM at once, so it stopped before the others took its GPUs.
+
+### What the streamer does now
+
+1. **A streamer DNS has never listed counts itself in.** A new pod sends its share from its first pass, while DNS still leaves it out.
+2. **A streamer DNS has listed and then leaves out keeps its last list.** It is being stopped and is draining (point 4). It keeps sending the GPUs it had, as it does when a lookup fails. It must not recalculate: as other leaving streamers drop out of DNS too, it would count itself in with fewer and fewer peers and take their GPUs and the survivors'. The first run on kind, without this rule, showed exactly that (five leaving streamers owned 870 GPUs between them).
+3. **Overlap after a change of list.** When the list changes, the GPUs a streamer gives away are still sent for `-handoff-passes` passes (default 1). Measured on kind, no GPU went more than 15 s without a reading at 0, 1, 2 or 3 passes (so the drain and the frozen list do the work, and the overlap is a precaution) ([testing_results.md](../testing_results.md#9-handoff-and-drain-measured)), so one pass is kept and more only adds duplicates. A change during an overlap starts a new overlap from everything being sent, so a GPU is never let go before a full overlap. The code is `refreshPeers`, `setHandoff` and `endHandoffPass` in [streamer.go](../internal/streamer/streamer.go).
+4. **Drain before stopping.** The chart gives the streamer a `preStop` hook with the built-in sleep action (no shell needed; the images have none), so Kubernetes waits before sending SIGTERM:
+
+```yaml
+lifecycle:
+  preStop:
+    sleep: { seconds: 40 }        # streamer.drainSeconds: 30 s DNS cache + one pass
+terminationGracePeriodSeconds: 50 # drain + 10 s to finish
+```
+
+### Duplicates, and why they are accepted
+
+Every point above turns a gap into a stretch where two streamers send the same GPU.
+
+- **In production** the reading's time comes from the GPU (the DCGM sample time), so both copies have the same `(gpu_uuid, ts, metric_name)` and message ID. The table's primary key keeps one.
+- **In this simulation** each streamer stamps its own pass time, so both copies are stored. On kind, a scaling sequence of 3 → 6 → 1 → 10 → 3 stored about 1.3 to 1.5 times the readings of the old code, depending on the overlap (table in [testing_results.md](../testing_results.md#9-handoff-and-drain-measured)). Most of it comes from a new streamer counting itself in and a leaving streamer draining, not from the overlap. Times are not rounded to make the copies match, because production does not need it.
+
+### What is not covered
+
+- **A crash** still leaves the dead streamer's GPUs unsent until the others' DNS answer changes and their next pass runs (about 11 s measured once, up to about 40 s). Closing that needs faster detection, such as watching Kubernetes EndpointSlices instead of DNS, which adds a client-go dependency and RBAC rules. It is a future goal.
+- **Fewer duplicates.** A shorter overlap, or a new streamer that waits for DNS before claiming GPUs, would send fewer copies but brings back short gaps. Telemetry favours the copies.
+
+### Costs
+
+- Removing a streamer takes 40 s longer, and so does each pod of a rolling update.
+- Extra readings in the simulation after each change (above): about 30 to 50% more than one send per GPU per pass during a scaling sequence.
+
+### Tests
+
+- **Unit** (`internal/streamer`, table-driven, no sleeping): a streamer DNS leaves out still sends its share (new and leaving); a GPU given away is sent for exactly `handoff-passes` passes, then stops, and 0 turns it off; a change during an overlap starts a new one; a GPU won back during an overlap is sent once; a streamer left with no GPUs still sends its handoff; a leaving streamer keeps its GPUs and takes no others. Each was checked by breaking the code on purpose; the two that survived at first led to removing a redundant check and to the "left with no GPUs" test.
+- **Chart** (`test/chart`): the streamer has the preStop sleep, of at least 40 s, a grace period of drain plus 10 s, and `-handoff-passes`.
+- **On kind:** [testing_results.md](../testing_results.md#9-handoff-and-drain-measured).

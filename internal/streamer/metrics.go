@@ -23,6 +23,7 @@ type Metrics struct {
 	overruns     prometheus.Counter
 	peers        prometheus.Gauge
 	owned        prometheus.Gauge
+	handoff      prometheus.Gauge
 }
 
 // NewMetrics registers the streamer metrics with reg. recordedGPUs is how many
@@ -50,13 +51,16 @@ func NewMetrics(reg prometheus.Registerer, recordedGPUs int) *Metrics {
 			Name: "streamer_peers", Help: "Streamers in the last known peer list, this one included.",
 		}),
 		owned: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "streamer_owned_gpus", Help: "GPUs this streamer sends. Zero means it is not in the peer list yet.",
+			Name: "streamer_owned_gpus", Help: "GPUs this streamer owns under the last peer list. The streamer_owned_gpus of all streamers should add up to streamer_recorded_gpus.",
+		}),
+		handoff: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "streamer_handoff_gpus", Help: "GPUs this streamer still sends only because it gave them away at the last change of peer list. Zero when nothing is changing.",
 		}),
 	}
 	for _, r := range []string{dropTimeout, dropRejected, dropError, dropEncode} {
 		m.dropped.WithLabelValues(r) // start at zero, so that "no drops" shows as 0
 	}
-	reg.MustRegister(recorded, m.sent, m.dropped, m.passDuration, m.overruns, m.peers, m.owned)
+	reg.MustRegister(recorded, m.sent, m.dropped, m.passDuration, m.overruns, m.peers, m.owned, m.handoff)
 	return m
 }
 
@@ -85,5 +89,11 @@ func (m *Metrics) setPeers(peers, owned int) {
 	if m != nil {
 		m.peers.Set(float64(peers))
 		m.owned.Set(float64(owned))
+	}
+}
+
+func (m *Metrics) setHandoff(gpus int) {
+	if m != nil {
+		m.handoff.Set(float64(gpus))
 	}
 }

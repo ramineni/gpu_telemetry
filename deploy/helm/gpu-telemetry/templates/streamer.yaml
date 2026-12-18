@@ -35,7 +35,9 @@ spec:
         {{- include "gpu-telemetry.scrapeAnnotations" . | nindent 8 }}
     spec:
       {{- include "gpu-telemetry.pullSecrets" . | nindent 6 }}
-      terminationGracePeriodSeconds: 15
+      # The drain (preStop sleep) comes out of the grace period, so the period
+      # is the drain plus time to finish the pass in flight.
+      terminationGracePeriodSeconds: {{ add .Values.streamer.drainSeconds 10 }}
       securityContext:
         {{- include "gpu-telemetry.podSecurity" . | nindent 8 }}
       containers:
@@ -48,11 +50,18 @@ spec:
             - -broker-dns={{ $fullname }}-broker
             - -interval={{ .Values.streamer.interval }}
             - -batch-size={{ .Values.streamer.batchSize }}
+            - -handoff-passes={{ .Values.streamer.handoffPasses }}
           env:
             # A streamer's identity is its pod's address, which is also what
             # the headless Service lists.
             - name: STREAMER_SELF_ID
               valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          # Kubernetes takes a stopping pod out of the Service at once, but the
+          # other streamers see that only when their DNS answer changes. Keep
+          # sending until then (no shell is needed for the sleep action).
+          lifecycle:
+            preStop:
+              sleep: { seconds: {{ .Values.streamer.drainSeconds }} }
           ports:
             - { name: admin, containerPort: 9100 }
           {{- include "gpu-telemetry.probes" . | nindent 10 }}

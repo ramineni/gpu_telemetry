@@ -31,6 +31,7 @@ func TestParseConfigDefaultsAndLists(t *testing.T) {
 	assert.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, c.PeerAddrs)
 	assert.Equal(t, 10*time.Second, c.Interval)
 	assert.Equal(t, 100, c.BatchSize)
+	assert.Equal(t, 1, c.HandoffPasses)
 	assert.Equal(t, 5*time.Second, c.PublishTimeout)
 	assert.Equal(t, ":9100", c.AdminAddr)
 }
@@ -54,6 +55,7 @@ func TestParseConfigErrors(t *testing.T) {
 		"zero interval":             append([]string{"-interval", "0s"}, ok...),
 		"zero timeout":              append([]string{"-publish-timeout", "0s"}, ok...),
 		"zero batch":                append([]string{"-batch-size", "0"}, ok...),
+		"negative handoff":          append([]string{"-handoff-passes", "-1"}, ok...),
 		"unknown flag":              append([]string{"-nope"}, ok...),
 		"bad duration":              append([]string{"-interval", "soon"}, ok...),
 	} {

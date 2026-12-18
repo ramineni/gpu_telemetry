@@ -35,6 +35,13 @@ type Options struct {
 	PublishTimeout time.Duration
 	// BatchSize is the most readings per Publish; default 100.
 	BatchSize int
+	// HandoffPasses is how many passes this streamer keeps sending the GPUs it
+	// has just given away when the peer list changes; 0, the default, stops
+	// at once. Streamers learn of a change at different times (DNS caches the
+	// list), so without an overlap a GPU can have no sender for a while. With
+	// it, the GPU is sent twice for a short time instead, and the database
+	// keeps one copy of readings that carry the same time.
+	HandoffPasses int
 
 	Logger  *slog.Logger // default slog.Default()
 	Metrics *Metrics     // optional
@@ -57,8 +64,8 @@ func (o *Options) setDefaults() error {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	if o.Interval < 0 || o.PublishTimeout < 0 || o.BatchSize < 0 {
-		return errors.New("streamer: Interval, PublishTimeout and BatchSize must not be negative")
+	if o.Interval < 0 || o.PublishTimeout < 0 || o.BatchSize < 0 || o.HandoffPasses < 0 {
+		return errors.New("streamer: Interval, PublishTimeout, BatchSize and HandoffPasses must not be negative")
 	}
 	return nil
 }
@@ -80,8 +87,12 @@ type Streamer struct {
 
 	// State of the passes. Only the goroutine in Run touches it.
 	peerList      []string // the last peer list that was received
-	owned         []int    // indexes in rec.GPUs of the GPUs this streamer sends
+	owned         []int    // indexes in rec.GPUs of the GPUs this streamer owns
+	handoff       []int    // GPUs given away at the last change, still sent; never in owned
+	handoffLeft   int      // passes left to send handoff
 	lookupFailing bool     // the last peer lookup failed
+	listed        bool     // DNS has listed this streamer at least once
+	leaving       bool     // DNS listed it once and no longer does: it is draining
 	dropping      bool     // the last pass dropped readings
 }
 
@@ -118,7 +129,7 @@ func (s *Streamer) Run(ctx context.Context) error {
 func (s *Streamer) sendPass(ctx context.Context) {
 	start := s.now()
 	s.refreshPeers(ctx)
-	if len(s.owned) == 0 || ctx.Err() != nil {
+	if len(s.owned)+len(s.handoff) == 0 || ctx.Err() != nil {
 		return
 	}
 
@@ -151,7 +162,7 @@ func (s *Streamer) sendPass(ctx context.Context) {
 		return false
 	}
 
-	for _, i := range s.owned {
+	for _, i := range slices.Concat(s.owned, s.handoff) {
 		g := &s.rec.GPUs[i]
 		for _, metric := range g.Metrics {
 			msg, err := encode(g, metric, at)
@@ -169,6 +180,7 @@ func (s *Streamer) sendPass(ctx context.Context) {
 	if flush() {
 		return
 	}
+	s.endHandoffPass()
 
 	took := s.now().Sub(start)
 	overran := took > s.opts.Interval
@@ -180,7 +192,21 @@ func (s *Streamer) sendPass(ctx context.Context) {
 		s.log.Info("publishing recovered", "sent", sent)
 	}
 	s.dropping = dropped > 0
-	s.log.Debug("sent pass", "sent", sent, "dropped", dropped, "gpus", len(s.owned), "took", took, "last_drop_reason", reason)
+	s.log.Debug("sent pass", "sent", sent, "dropped", dropped, "gpus", len(s.owned), "handoff_gpus", len(s.handoff), "took", took, "last_drop_reason", reason)
+}
+
+// endHandoffPass counts down the overlap after a change of peer list, and
+// stops sending the GPUs given away once it has run its course.
+func (s *Streamer) endHandoffPass() {
+	if s.handoffLeft == 0 {
+		return
+	}
+	s.handoffLeft--
+	if s.handoffLeft == 0 {
+		s.log.Info("handed over the GPUs given away", "gpus", len(s.handoff))
+		s.handoff = nil
+		s.m.setHandoff(0)
+	}
 }
 
 // publish sends a batch within the time limit. It returns how many readings
@@ -226,10 +252,34 @@ func (s *Streamer) logDrop(n int, reason string, err error) {
 // streamer owns if the answer changed. If the lookup fails or finds nobody it
 // keeps the last list: a DNS hiccup must not make every streamer think it is
 // alone and send everything, nor think there is no work and send nothing.
+//
+// A streamer that DNS leaves out is in one of two cases, and must keep
+// sending in both; another streamer that does not know yet sends the same
+// GPUs too, which the handoff and the database's key make harmless.
+//   - DNS has never listed it: it has just started, and appears in DNS only
+//     after a delay. It counts itself in, and sends its share from the start.
+//   - DNS listed it before: it is being stopped and runs its drain (the
+//     chart's preStop sleep). It keeps its last list and so its GPUs, as for
+//     a failed lookup. It must not recalculate: as other leaving streamers
+//     drop out of DNS too, it would take their GPUs and the survivors'.
 func (s *Streamer) refreshPeers(ctx context.Context) {
 	peers, err := s.peers.Peers(ctx)
 	if err == nil && len(peers) == 0 {
 		err = errors.New("no streamers found")
+	}
+	if err == nil {
+		switch {
+		case slices.Contains(peers, s.opts.SelfID):
+			s.listed, s.leaving = true, false
+		case s.listed:
+			if !s.leaving {
+				s.log.Info("this streamer is no longer listed, so it is being stopped; it keeps sending its GPUs until then", "gpus", len(s.owned)+len(s.handoff))
+				s.leaving = true
+			}
+			return
+		default:
+			peers = sortedIDs(append(slices.Clone(peers), s.opts.SelfID))
+		}
 	}
 	if err != nil {
 		if ctx.Err() == nil && !s.lookupFailing {
@@ -245,13 +295,32 @@ func (s *Streamer) refreshPeers(ctx context.Context) {
 	if slices.Equal(peers, s.peerList) {
 		return
 	}
+	sending := slices.Concat(s.owned, s.handoff)
 	s.peerList = peers
 	s.owned = ownedBy(s.opts.SelfID, peers, s.rec.GPUs)
+	s.setHandoff(sending)
 	s.m.setPeers(len(peers), len(s.owned))
-	s.log.Info("the list of streamers changed", "peers", len(peers), "owned_gpus", len(s.owned), "recorded_gpus", len(s.rec.GPUs))
-	if !slices.Contains(peers, s.opts.SelfID) {
-		s.log.Warn("this streamer is not in the list yet, so it sends nothing", "self", s.opts.SelfID, "peers", peers)
+	s.log.Info("the list of streamers changed", "peers", len(peers), "owned_gpus", len(s.owned), "handoff_gpus", len(s.handoff), "recorded_gpus", len(s.rec.GPUs))
+}
+
+// setHandoff starts an overlap after a change of list: the GPUs this streamer
+// was sending and no longer owns are sent for HandoffPasses more passes. A
+// change during an overlap starts it again from what was being sent, so a GPU
+// is never let go before a full overlap. Before the first list nothing was
+// being sent, so the first list starts no overlap.
+func (s *Streamer) setHandoff(sending []int) {
+	s.handoff, s.handoffLeft = nil, 0
+	if s.opts.HandoffPasses > 0 {
+		for _, i := range sending {
+			if !slices.Contains(s.owned, i) && !slices.Contains(s.handoff, i) {
+				s.handoff = append(s.handoff, i)
+			}
+		}
+		if len(s.handoff) > 0 {
+			s.handoffLeft = s.opts.HandoffPasses
+		}
 	}
+	s.m.setHandoff(len(s.handoff))
 }
 
 // encode builds the queue message for one reading.

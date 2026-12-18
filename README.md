@@ -57,7 +57,7 @@ The data is telemetry: one late or missing reading matters little because the ne
 |---|---|---|
 | **Delivery** | At-least-once; the database key removes repeats | Repeats occur; no exactly-once |
 | **Ordering** | None in the queue; the API sorts by time | A collector may save newer readings before older ones |
-| **Scaling** | Add or remove streamers and collectors (1 to 10) with `kubectl scale`, brokers by changing the replica count | For about 10 to 15 seconds after a streamer change a GPU may be sent twice or skipped. Accepted for simulated data. Before removing a broker, let collectors empty it |
+| **Scaling** | Add or remove streamers and collectors (1 to 10) with `kubectl scale`, brokers by changing the replica count | No reading was skipped in the measured scaling runs; for a short time some GPUs are sent twice, which the database key absorbs when times come from the GPU. Removing a streamer takes 40 s (it drains first). Before removing a broker, let collectors empty it |
 | **Durability** | A publish is confirmed only after the disk flush, so a process or machine crash loses no confirmed message | Each publish pays for a flush; group commit shares it between concurrent publishes |
 | **Availability** | Any live broker accepts any message; no leader election, no quorum | No replication: a broker's unread messages wait for its return and are lost with its disk |
 | **Backpressure** | Bounded memory everywhere: leased messages are capped, batches and queues have limits, a full broker refuses publishes | When every broker is full, newest readings are missed until space frees up. Dropping the oldest instead is a future goal |
@@ -102,7 +102,7 @@ The data is telemetry: one late or missing reading matters little because the ne
 
 | Failure | Result |
 |---|---|
-| A streamer dies | The others take over its GPUs within about 11 seconds. A pass or part of one may be missing for those GPUs |
+| A streamer crashes | The others take over its GPUs within about 11 seconds. A pass or part of one may be missing for those GPUs. A streamer that is removed on purpose drains first and loses nothing |
 | A collector dies | Its leased messages are redelivered to another collector; none are lost |
 | A broker pod dies | Streamers publish to the other brokers meanwhile; the pod returns with its disk |
 | A broker's disk is lost | **Its unread messages are lost.** There is no replication (a known limit) |
@@ -300,6 +300,7 @@ The whole project was built with Claude Code (Claude Opus 5.5 and Sonnet 5.5), w
 |---|---|
 | [docs/design.md](docs/design.md) | Problem, goals, architecture, behaviour under failure |
 | [docs/deployment.md](docs/deployment.md) | What the chart installs, start-up order, database users, security, what was measured |
+| [testing_results.md](testing_results.md) | The results of the final run: tests, coverage, lint, install on kind, the API, a collector and broker kill, and scaling |
 | [TESTING.md](TESTING.md) | The automated tests (what they check, how to run them, coverage, benchmark) and a step-by-step manual test on a kind cluster |
 | [docs/api.md](docs/api.md) | REST routes, paging, errors |
 | [docs/database.md](docs/database.md) | Tables, indexes, access rights |

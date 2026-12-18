@@ -61,7 +61,7 @@ Challenge any decision above that conflicts with the brief, the CSV or another d
 
 The prompts as typed, with what each produced. Numbers match the references in the sections above and below.
 
-| # | Prompt (verbatim) | What the AI produced |
+| # | Prompt | What the AI produced |
 |---|---|---|
 | 1 | "Read the GPU telemetry Pipeline Message Queue.pdf and profiled the CSV generate a plan first which have the Problem, Goals, Future Goals , high level architecture.  It has to run on my laptop, and I prefer simple over clever. Ask me about anything that would change the architecture. No code yet." | Read the brief, profiled the CSV, and asked about queue availability, datastore and how streamers divide the data |
 | 2 | "Compare sharded and replicated brokers on scale, performance and availability. The brief says we won't go past 10 streamers/collectors, so do we need replication at all? Recommend one and tell me what we lose." | Comparison and a recommendation for sharded brokers |

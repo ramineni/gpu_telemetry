@@ -42,6 +42,13 @@ streamer:
   replicas: 3           # 1 to 10, as above
   interval: 10s         # one pass over the recording
   batchSize: 100
+  # After the list of streamers changes, keep sending the GPUs given away for
+  # this many passes, so that none goes unsent while the others catch up.
+  handoffPasses: 1
+  # A streamer being removed keeps sending for this long before it is told to
+  # stop, so that the others see it gone first: DNS caches the list for up to
+  # 30 s, plus one pass. The pod's grace period is this plus 10 s.
+  drainSeconds: 40
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { memory: 256Mi }

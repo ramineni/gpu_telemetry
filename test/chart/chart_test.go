@@ -104,6 +104,13 @@ type container struct {
 	Probes          struct{}                     `yaml:"-"`
 	ReadinessProbe  map[string]any               `yaml:"readinessProbe"`
 	LivenessProbe   map[string]any               `yaml:"livenessProbe"`
+	Lifecycle       struct {
+		PreStop struct {
+			Sleep struct {
+				Seconds int `yaml:"seconds"`
+			} `yaml:"sleep"`
+		} `yaml:"preStop"`
+	} `yaml:"lifecycle"`
 }
 
 type envVar struct {
@@ -441,6 +448,26 @@ func TestBrokerIsGivenLongerThanItsShutdownToStop(t *testing.T) {
 		if o.Metadata.Name == "telemetry-broker" && o.Kind == "StatefulSet" {
 			assert.Greater(t, float64(o.Spec.Template.Spec.TerminationGracePeriodSeconds), shutdown.Seconds())
 		}
+	}
+}
+
+// A streamer being removed drains: it keeps sending during a preStop sleep that
+// outlasts the DNS cache, and its grace period leaves time after the sleep.
+func TestStreamerDrainsBeforeStopping(t *testing.T) {
+	for _, sets := range [][]string{nil, {"streamer.drainSeconds=55"}} {
+		found := false
+		for _, o := range render(t, sets...) {
+			if o.Metadata.Name != "telemetry-streamer" || o.Kind != "Deployment" {
+				continue
+			}
+			found = true
+			spec := o.pod().Spec
+			drain := spec.Containers[0].Lifecycle.PreStop.Sleep.Seconds
+			assert.GreaterOrEqual(t, drain, 40, "%v: the drain must outlast the 30 s DNS cache plus a pass", sets)
+			assert.Equal(t, drain+10, spec.TerminationGracePeriodSeconds, "%v: the grace period is the drain plus 10 s", sets)
+			assert.Contains(t, spec.Containers[0].Args, "-handoff-passes=1", "%v", sets)
+		}
+		assert.True(t, found)
 	}
 }
 

@@ -187,20 +187,162 @@ func TestEachPassCarriesTheTimeItWasSent(t *testing.T) {
 	assert.NotEqual(t, msgs[0].ID, msgs[6].ID, "the same reading in a later pass is a new reading")
 }
 
-func TestNothingIsSentUntilTheStreamerIsInThePeerList(t *testing.T) {
-	peers := &fakePeers{results: []peerResult{alive("10.0.0.2"), alive("10.0.0.2", "10.0.0.1")}}
-	r := newRig(t, testRecording(20), "10.0.0.1", peers)
+func TestAStreamerCountsItselfWhenDNSLeavesItOut(t *testing.T) {
+	rec := testRecording(20)
+	both := []string{"10.0.0.1", "10.0.0.2"}
+	for name, answers := range map[string][]peerResult{
+		// A new pod is listed by DNS only after a delay.
+		"not listed yet": {alive("10.0.0.2"), alive(both...)},
+		// A pod being stopped is taken off at once, while its drain still runs.
+		"already taken off": {alive(both...), alive("10.0.0.2")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, rec, "10.0.0.1", &fakePeers{results: answers})
+			want := gpusOf(t, newRigSent(t, rec, "10.0.0.1", both))
 
+			r.sendPass(context.Background())
+			assert.Equal(t, want, gpusOf(t, r.broker.messages()), "it sends its own share, as if it were listed")
+			assert.EqualValues(t, 2, r.counter(r.m.peers))
+			assert.EqualValues(t, len(want), r.counter(r.m.owned))
+
+			r.broker.batches = nil
+			r.sendPass(context.Background())
+			assert.Equal(t, want, gpusOf(t, r.broker.messages()), "the list did not change, so neither does its share")
+			assert.Equal(t, 1, bytes.Count(r.logs.Bytes(), []byte("list of streamers changed")))
+		})
+	}
+}
+
+// gpusOf returns the GPUs that msgs carry readings of.
+func gpusOf(t *testing.T, msgs []client.Message) map[string]bool {
+	t.Helper()
+	gpus := map[string]bool{}
+	for _, m := range msgs {
+		gpus[decode(t, m).GpuUuid] = true
+	}
+	return gpus
+}
+
+// newRigSent returns what self sends in one pass when the list is peers.
+func newRigSent(t *testing.T, rec *Recording, self string, peers []string) []client.Message {
+	t.Helper()
+	r := newRig(t, rec, self, &fakePeers{results: []peerResult{alive(peers...)}})
 	r.sendPass(context.Background())
-	assert.Empty(t, r.broker.messages(), "this streamer is not in the list, so a streamer sending all would be a duplicate")
-	assert.Contains(t, r.logs.String(), "not in the list yet")
+	return r.broker.messages()
+}
+
+func TestGPUsGivenAwayAreStillSentForTheHandoffPasses(t *testing.T) {
+	rec := testRecording(30)
+	one, three := []string{"10.0.0.1"}, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+	all := gpusOf(t, newRigSent(t, rec, "10.0.0.1", one))
+	mine := gpusOf(t, newRigSent(t, rec, "10.0.0.1", three))
+	require.Less(t, len(mine), len(all), "the test needs GPUs to move")
+
+	for _, passes := range []int{0, 1, 3} {
+		t.Run(fmt.Sprint(passes, " passes"), func(t *testing.T) {
+			r := newRig(t, rec, "10.0.0.1", &fakePeers{results: []peerResult{alive(one...), alive(three...)}}, func(o *Options) { o.HandoffPasses = passes })
+			r.sendPass(context.Background()) // alone: everything; the first list is not a change
+			assert.Zero(t, r.counter(r.m.handoff))
+
+			for pass := 1; pass <= passes+1; pass++ {
+				r.broker.batches = nil
+				r.sendPass(context.Background())
+				got := r.broker.messages()
+				if pass <= passes {
+					assert.Equal(t, all, gpusOf(t, got), "pass %d: still sending what it gave away", pass)
+					assert.Len(t, got, len(all)*3, "pass %d: each reading once, no GPU twice", pass)
+				} else {
+					assert.Equal(t, mine, gpusOf(t, got), "after the overlap only its own share")
+					assert.Zero(t, r.counter(r.m.handoff))
+				}
+			}
+			assert.EqualValues(t, len(mine), r.counter(r.m.owned), "owned counts its share only, never the handoff")
+		})
+	}
+}
+
+func TestAChangeDuringAHandoffStartsANewOneFromWhatWasBeingSent(t *testing.T) {
+	rec := testRecording(30)
+	one := []string{"10.0.0.1"}
+	two := []string{"10.0.0.1", "10.0.0.2"}
+	three := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+	all := gpusOf(t, newRigSent(t, rec, "10.0.0.1", one))
+	mine := gpusOf(t, newRigSent(t, rec, "10.0.0.1", three))
+
+	peers := &fakePeers{results: []peerResult{alive(one...), alive(two...), alive(three...)}}
+	r := newRig(t, rec, "10.0.0.1", peers, func(o *Options) { o.HandoffPasses = 2 })
+	r.sendPass(context.Background()) // alone
+	r.sendPass(context.Background()) // two streamers: handoff pass 1 of 2
+	r.broker.batches = nil
+	r.sendPass(context.Background()) // three: a new handoff of 2 passes, from all it was sending
+	assert.Equal(t, all, gpusOf(t, r.broker.messages()), "nothing is let go before a full overlap")
+	r.broker.batches = nil
+	r.sendPass(context.Background())
+	assert.Equal(t, all, gpusOf(t, r.broker.messages()))
+	r.broker.batches = nil
+	r.sendPass(context.Background())
+	assert.Equal(t, mine, gpusOf(t, r.broker.messages()))
+}
+
+func TestALeavingStreamerKeepsItsGPUsAndTakesNoOthers(t *testing.T) {
+	rec := testRecording(30)
+	all := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+	mine := gpusOf(t, newRigSent(t, rec, "10.0.0.1", all))
+	// 10.0.0.1 and 10.0.0.2 are both being stopped: DNS drops one, then both.
+	peers := &fakePeers{results: []peerResult{alive(all...), alive("10.0.0.1", "10.0.0.3"), alive("10.0.0.3")}}
+	r := newRig(t, rec, "10.0.0.1", peers, func(o *Options) { o.HandoffPasses = 3 })
+	r.sendPass(context.Background())
+	r.sendPass(context.Background()) // 10.0.0.2 left: this one takes some of its GPUs, with a handoff
+	took := gpusOf(t, r.broker.messages())
+	r.broker.batches = nil
+	r.sendPass(context.Background()) // now this one is taken off too
+	assert.Equal(t, took, gpusOf(t, r.broker.messages()), "a leaving streamer keeps what it was sending")
+	assert.NotEqual(t, len(rec.GPUs), len(gpusOf(t, r.broker.messages())), "it did not count itself in with the one survivor and take everything")
+	assert.Contains(t, r.logs.String(), "no longer listed")
+	assert.Subset(t, keys(took), keys(mine))
+}
+
+func keys(m map[string]bool) (out []string) {
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func TestAStreamerLeftWithNoGPUsStillSendsItsHandoff(t *testing.T) {
+	rec := testRecording(1)
+	self := "10.0.0.1"
+	var other string // a peer that wins the only GPU
+	for i := 2; other == ""; i++ {
+		if id := fmt.Sprintf("10.0.0.%d", i); Owner(rec.GPUs[0].UUID, []string{self, id}) == id {
+			other = id
+		}
+	}
+	r := newRig(t, rec, self, &fakePeers{results: []peerResult{alive(self), alive(self, other)}}, func(o *Options) { o.HandoffPasses = 1 })
+	r.sendPass(context.Background())
+	r.broker.batches = nil
+	r.sendPass(context.Background())
+	assert.Len(t, r.broker.messages(), 3, "it owns nothing now, but still sends the GPU it gave away")
 	assert.Zero(t, r.counter(r.m.owned))
-	assert.EqualValues(t, 1, r.counter(r.m.peers))
-
+	r.broker.batches = nil
 	r.sendPass(context.Background())
-	assert.NotEmpty(t, r.broker.messages())
-	assert.Greater(t, r.counter(r.m.owned), 0.0)
-	assert.EqualValues(t, 2, r.counter(r.m.peers))
+	assert.Empty(t, r.broker.messages(), "and then stops")
+}
+
+func TestAGPUWonBackDuringAHandoffIsSentOnce(t *testing.T) {
+	rec := testRecording(30)
+	one, three := []string{"10.0.0.1"}, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+	all := gpusOf(t, newRigSent(t, rec, "10.0.0.1", one))
+	peers := &fakePeers{results: []peerResult{alive(one...), alive(three...), alive(one...)}}
+	r := newRig(t, rec, "10.0.0.1", peers, func(o *Options) { o.HandoffPasses = 3 })
+	r.sendPass(context.Background())
+	r.sendPass(context.Background())
+	r.broker.batches = nil
+	r.sendPass(context.Background()) // alone again: everything is its own, nothing to hand off
+	msgs := r.broker.messages()
+	assert.Equal(t, all, gpusOf(t, msgs))
+	assert.Len(t, msgs, len(all)*3, "each reading once")
+	assert.Zero(t, r.counter(r.m.handoff))
 }
 
 func TestALookupThatFailsKeepsTheLastList(t *testing.T) {
@@ -421,6 +563,7 @@ func TestNewChecksItsArguments(t *testing.T) {
 		"negative batch":   {rec, Options{SelfID: "a", BatchSize: -1}, "negative"},
 		"negative timeout": {rec, Options{SelfID: "a", PublishTimeout: -1}, "negative"},
 		"negative pause":   {rec, Options{SelfID: "a", Interval: -1}, "negative"},
+		"negative handoff": {rec, Options{SelfID: "a", HandoffPasses: -1}, "negative"},
 	} {
 		_, err := New(tc.rec, peers, pub, tc.opts)
 		require.Error(t, err, name)

@@ -74,8 +74,8 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 **Splitting work between streamers**
 - Streamers discover each other through a headless Service and assign each GPU by consistent (rendezvous) hashing. The hash decides which **streamer** sends a GPU; which **broker** receives a batch is decided separately, by rotation. Details: [docs/streamer.md](streamer.md).
 - **A Deployment is enough; no StatefulSet needed.** Hashing needs only a unique ID per live pod (its IP, from the Downward API) and the current peer list (DNS). Streamers keep no disk state, so a replacement pod can have a new identity. Brokers differ: each must get its own disk back, so they are a StatefulSet.
-- A streamer starts sending once its own IP appears in the peer list. If a DNS lookup fails, it keeps the last known list.
-- `kubectl scale` therefore works without restarts. Until every streamer sees the new peer list (DNS caching can take roughly 30 seconds or more), a GPU may be sent twice or skipped. This is simulated data, and the README will say so.
+- A new streamer counts itself in before DNS lists it. If a DNS lookup fails, or a listed streamer drops out of DNS because it is being stopped, it keeps the last known list.
+- `kubectl scale` therefore works without restarts. Streamers see a new peer list at different times (DNS caches it for about 30 seconds), so for one pass after a change a streamer keeps sending the GPUs it gave away, and a removed streamer keeps sending during a 40 s drain. Without this, the old code skipped one pass for some GPUs when streamers were removed (measured on kind); with it no GPU was skipped in the measured runs; some are sent twice for a short time, which the database key absorbs when times come from the GPU ([streamer.md](streamer.md#no-gaps-during-planned-scaling)). A crash still leaves a short gap.
 
 **Storage** (tables, keys and queries: [database.md](database.md))
 - `gpus`: one row per UUID, upserted by collectors.

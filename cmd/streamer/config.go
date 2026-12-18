@@ -24,6 +24,7 @@ type Config struct {
 	BrokerAddrs    []string // fixed broker list (local runs); used instead of BrokerDNS
 	Interval       time.Duration
 	BatchSize      int
+	HandoffPasses  int
 	PublishTimeout time.Duration
 	AdminAddr      string
 	LogLevel       string
@@ -47,6 +48,7 @@ func parseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.StringVar(&brokers, "broker-addrs", "", "comma-separated broker host:port list, for local runs; replaces -broker-dns")
 	fs.DurationVar(&c.Interval, "interval", 10*time.Second, "time between passes; each pass sends every reading of this streamer's GPUs once")
 	fs.IntVar(&c.BatchSize, "batch-size", 100, "most readings sent to a broker at once")
+	fs.IntVar(&c.HandoffPasses, "handoff-passes", 1, "passes to keep sending the GPUs given away when the list of streamers changes, so that none goes unsent while the others catch up; 0 turns it off")
 	fs.DurationVar(&c.PublishTimeout, "publish-timeout", 5*time.Second, "give up on a batch after this long and drop it, so that old data is not sent late")
 	fs.StringVar(&c.AdminAddr, "admin-addr", ":9100", "address for /healthz, /readyz and /metrics")
 	fs.StringVar(&c.LogLevel, "log-level", "info", "debug, info, warn or error")
@@ -79,6 +81,8 @@ func (c Config) validate() error {
 		return errors.New("self-id is required with peer-dns or peers")
 	case c.Interval <= 0 || c.PublishTimeout <= 0 || c.BatchSize <= 0:
 		return errors.New("interval, publish-timeout and batch-size must be positive")
+	case c.HandoffPasses < 0:
+		return errors.New("handoff-passes must not be negative")
 	}
 	return nil
 }

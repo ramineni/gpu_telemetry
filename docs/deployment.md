@@ -99,6 +99,8 @@ Broker volumes are made writable for the image's user by `fsGroup: 65532`, and P
 | `image.repository`, `image.tag` | `gpu-telemetry`, chart `appVersion` | Where the images are |
 | `streamer.replicas`, `collector.replicas` | 3, 2 | 1 to 10 |
 | `streamer.interval` | `10s` | One pass over the recording. 21 million rows a day at the default |
+| `streamer.handoffPasses` | 3 | Passes a streamer keeps sending the GPUs it gave away after the list of streamers changes ([streamer.md](streamer.md#no-gaps-during-planned-scaling)) |
+| `streamer.drainSeconds` | 40 | preStop sleep before a removed streamer gets SIGTERM; its grace period is this plus 10 s |
 | `broker.replicas` | 3 | |
 | `broker.storage.size`, `broker.maxBytes` | 2 Gi, 1 GiB | The disk limit must leave room on the volume. A test checks that |
 | `postgres.storage.size` | 20 Gi | A day of readings is about 6.6 GB. `values-kind.yaml` uses 5 Gi |
