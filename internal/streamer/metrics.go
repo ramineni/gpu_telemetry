@@ -8,10 +8,11 @@ import (
 
 // Reasons a reading was dropped. They are the values of the "reason" label.
 const (
-	dropTimeout  = "timeout"  // no broker stored it within the publish time limit
-	dropRejected = "rejected" // the broker's API refused it, which retrying cannot fix
-	dropError    = "error"    // anything else, such as the client having been closed
-	dropEncode   = "encode"   // it could not be turned into a message
+	dropTimeout  = "timeout"       // no broker stored it within the publish time limit
+	dropRejected = "rejected"      // the broker's API refused it, which retrying cannot fix
+	dropError    = "error"         // anything else, such as the client having been closed
+	dropEncode   = "encode"        // it could not be turned into a message
+	dropDeadline = "pass_deadline" // the pass reached its time limit before this reading was sent
 )
 
 // Metrics counts what a Streamer sends and drops. A nil *Metrics is valid and
@@ -57,7 +58,7 @@ func NewMetrics(reg prometheus.Registerer, recordedGPUs int) *Metrics {
 			Name: "streamer_handoff_gpus", Help: "GPUs this streamer still sends only because it gave them away at the last change of peer list. Zero when nothing is changing.",
 		}),
 	}
-	for _, r := range []string{dropTimeout, dropRejected, dropError, dropEncode} {
+	for _, r := range []string{dropTimeout, dropRejected, dropError, dropEncode, dropDeadline} {
 		m.dropped.WithLabelValues(r) // start at zero, so that "no drops" shows as 0
 	}
 	reg.MustRegister(recorded, m.sent, m.dropped, m.passDuration, m.overruns, m.peers, m.owned, m.handoff)

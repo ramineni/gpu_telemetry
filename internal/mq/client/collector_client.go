@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"time"
@@ -110,6 +111,10 @@ func (c *CollectorClient) Run(ctx context.Context, h Handler) error {
 	defer cancelHandlers()
 
 	loops := make(map[string]*brokerLoop)
+	// Loops of brokers that have gone. Each finishes its batch and then ends, but
+	// until it has, shutdown must wait for it as well: its handler may be in the
+	// middle of a database transaction.
+	var retired []*brokerLoop
 	lookups := &streak{log: c.log, what: "broker lookup"}
 	ticker := time.NewTicker(c.opts.RefreshInterval)
 	defer ticker.Stop()
@@ -120,19 +125,31 @@ func (c *CollectorClient) Run(ctx context.Context, h Handler) error {
 			}
 		} else {
 			lookups.ok()
-			c.reconcile(ctx, handlerCtx, loops, addrs, h)
+			retired = append(retired, c.reconcile(ctx, handlerCtx, loops, addrs, h)...)
+			retired = slices.DeleteFunc(retired, (*brokerLoop).finished) // bounds the list
 		}
 		select {
 		case <-ctx.Done():
-			return c.shutdown(loops, cancelHandlers)
+			return c.shutdown(slices.Concat(slices.Collect(maps.Values(loops)), retired), cancelHandlers)
 		case <-ticker.C:
 		}
 	}
 }
 
+// finished reports whether the loop has ended.
+func (l *brokerLoop) finished() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // reconcile starts a loop for each new broker and stops the loop of each
-// broker that has gone. A stopped loop finishes the batch it is handling.
-func (c *CollectorClient) reconcile(ctx, handlerCtx context.Context, loops map[string]*brokerLoop, addrs []string, h Handler) {
+// broker that has gone. A stopped loop finishes the batch it is handling. It
+// returns the loops it stopped, so that the caller can wait for them at shutdown.
+func (c *CollectorClient) reconcile(ctx, handlerCtx context.Context, loops map[string]*brokerLoop, addrs []string, h Handler) (removed []*brokerLoop) {
 	for _, a := range addrs {
 		if loops[a] != nil {
 			continue
@@ -150,15 +167,17 @@ func (c *CollectorClient) reconcile(ctx, handlerCtx context.Context, loops map[s
 		if !slices.Contains(addrs, a) {
 			l.cancel()
 			delete(loops, a)
+			removed = append(removed, l)
 			c.log.Info("broker removed", "broker", a)
 		}
 	}
 	c.opts.Metrics.setBrokers("collector", len(loops))
+	return removed
 }
 
 // shutdown waits for every loop, cancelling the handlers if they overrun the
 // grace period.
-func (c *CollectorClient) shutdown(loops map[string]*brokerLoop, cancelHandlers context.CancelFunc) error {
+func (c *CollectorClient) shutdown(loops []*brokerLoop, cancelHandlers context.CancelFunc) error {
 	all := make(chan struct{})
 	go func() {
 		for _, l := range loops {

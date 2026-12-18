@@ -512,6 +512,44 @@ func TestABatchThatHangsIsGivenUpAfterThePublishTimeout(t *testing.T) {
 	})
 }
 
+// With every broker down each batch waits for its own timeout, so a long pass
+// would take minutes and send readings stamped with the time it started. A pass
+// stops at one interval, and everything it did not send is counted.
+func TestAPassStopsAtTheIntervalWhenEveryBatchTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, testRecording(20), "10.0.0.1", &fakePeers{results: []peerResult{alive("10.0.0.1")}},
+			func(o *Options) { o.PublishTimeout = 5 * time.Second; o.Interval = 12 * time.Second })
+		r.broker.fail = func(_ int, ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		start := time.Now()
+		r.sendPass(context.Background())
+
+		assert.Equal(t, 12*time.Second, time.Since(start), "the pass stopped at the interval, not after 15 batches of 5 s")
+		assert.Equal(t, 3, r.broker.calls(), "two batches timed out, and the third was cut by the pass limit")
+		dropped := func(reason string) float64 { return r.counter(r.m.dropped.WithLabelValues(reason)) }
+		assert.EqualValues(t, 12, dropped(dropTimeout), "three batches of four were tried")
+		assert.EqualValues(t, 48, dropped(dropDeadline), "the other 12 batches were never tried")
+		assert.EqualValues(t, 60, dropped(dropTimeout)+dropped(dropDeadline), "every reading of the 20 GPUs is accounted for")
+		assert.Contains(t, r.logs.String(), "reached its time limit")
+		assert.True(t, r.dropping)
+	})
+}
+
+// A slow pass that reaches its limit while the brokers still answer loses only
+// what it had not sent, and the next pass starts normally.
+func TestAPassThatReachesTheLimitWhileBrokersAnswerSlowlyDropsOnlyTheRest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, testRecording(4), "10.0.0.1", &fakePeers{results: []peerResult{alive("10.0.0.1")}},
+			func(o *Options) { o.Interval = 5 * time.Second }) // 12 readings in batches of 4
+		r.broker.fail = func(int, context.Context) error { time.Sleep(3 * time.Second); return nil }
+		r.sendPass(context.Background())
+		// Batch 1 ends at 3 s and batch 2 at 6 s, past the limit: its answer
+		// still counts, and the third batch is never started.
+		assert.Equal(t, 2, r.broker.calls())
+		assert.EqualValues(t, 8, r.counter(r.m.sent))
+		assert.EqualValues(t, 4, r.counter(r.m.dropped.WithLabelValues(dropDeadline)))
+	})
+}
+
 func TestRunSendsAPassEveryIntervalUntilItIsStopped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newRig(t, testRecording(1), "10.0.0.1", &fakePeers{results: []peerResult{alive("10.0.0.1")}},
@@ -582,6 +620,6 @@ func TestWorksWithoutMetricsAndMetricsStartAtZero(t *testing.T) {
 	s.sendPass(context.Background()) // no Metrics: must not panic
 
 	m := NewMetrics(prometheus.NewRegistry(), 247)
-	assert.Equal(t, 4, testutil.CollectAndCount(m.dropped), "a missing series would look like no problem")
+	assert.Equal(t, 5, testutil.CollectAndCount(m.dropped), "a missing series would look like no problem")
 	assert.EqualValues(t, 0, testutil.ToFloat64(m.owned))
 }

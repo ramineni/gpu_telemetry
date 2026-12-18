@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -223,6 +225,88 @@ func TestHandleBatchLeavesTheBatchForRedeliveryWhenTheDatabaseFails(t *testing.T
 	assert.Zero(t, testutil.ToFloat64(c.metrics.saved))
 }
 
+// fussyDB refuses, by value, every reading of the GPUs named in refuse, as
+// PostgreSQL does with a value it cannot store. Other readings are saved.
+type fussyDB struct {
+	fakeDB
+	refuse map[string]string // GPU UUID -> SQLSTATE
+	other  error             // returned for every call after failOn calls, if set
+	failOn int
+}
+
+func (f *fussyDB) SaveReadings(ctx context.Context, gpus []store.GPU, readings []store.Reading) (int, error) {
+	f.mu.Lock()
+	n := f.calls + 1
+	f.mu.Unlock()
+	if f.other != nil && n > f.failOn {
+		f.mu.Lock()
+		f.calls++
+		f.mu.Unlock()
+		return 0, f.other
+	}
+	for _, r := range readings {
+		if code, ok := f.refuse[r.GPUUUID]; ok {
+			f.mu.Lock()
+			f.calls++
+			f.mu.Unlock()
+			return 0, fmt.Errorf("store: insert readings: %w", &pgconn.PgError{Code: code})
+		}
+	}
+	return f.fakeDB.SaveReadings(ctx, gpus, readings)
+}
+
+func readingOf(gpu string) *telemetryv1.Reading {
+	r := good()
+	r.GpuUuid = gpu
+	return r
+}
+
+// One reading that PostgreSQL refuses by value must not fail the 99 good ones
+// with it: retrying the batch cannot help, and after ten attempts the broker
+// would dead-letter all of it.
+func TestHandleBatchDropsOnlyTheReadingsTheDatabaseRefusesByValue(t *testing.T) {
+	tests := map[string]struct {
+		code        string
+		wantRefused int
+		wantErr     bool
+	}{
+		"data exception":         {code: "22003", wantRefused: 1},
+		"constraint":             {code: "23514", wantRefused: 1},
+		"connection failure":     {code: "08006", wantErr: true},
+		"out of disk (class 53)": {code: "53100", wantErr: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			db := &fussyDB{refuse: map[string]string{"GPU-bad": tc.code}}
+			c := newCollector(db, nil, prometheus.NewRegistry())
+			batch := []client.Delivery{
+				delivery(t, 0, readingOf("GPU-a")), delivery(t, 1, readingOf("GPU-bad")), delivery(t, 2, readingOf("GPU-b")),
+			}
+			err := c.HandleBatch(context.Background(), batch)
+			if tc.wantErr {
+				require.Error(t, err, "other failures are retried with the whole batch")
+				assert.Equal(t, 1, db.calls, "and are not split")
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, db.readings, 2)
+			assert.EqualValues(t, 1, testutil.ToFloat64(c.metrics.rejected.WithLabelValues(reasonRefused)))
+			assert.EqualValues(t, 2, testutil.ToFloat64(c.metrics.saved))
+		})
+	}
+}
+
+func TestHandleBatchRetriesTheBatchIfSavingOneByOneHitsAnotherFailure(t *testing.T) {
+	cause := errors.New("connection reset")
+	// The whole batch is refused (call 1), then the first reading is saved
+	// (call 2) and the second finds the connection gone (call 3).
+	db := &fussyDB{refuse: map[string]string{"GPU-bad": "22003"}, other: cause, failOn: 2}
+	c := newCollector(db, nil, prometheus.NewRegistry())
+	batch := []client.Delivery{delivery(t, 0, readingOf("GPU-a")), delivery(t, 1, readingOf("GPU-bad"))}
+	err := c.HandleBatch(context.Background(), batch)
+	assert.ErrorIs(t, err, cause, "the batch is delivered again; the saved reading is skipped by the database then")
+}
+
 func TestHandleBatchPassesTheContextToTheDatabase(t *testing.T) {
 	db := &fakeDB{}
 	c := newCollector(db, nil, prometheus.NewRegistry())
@@ -266,5 +350,5 @@ func TestHandleBatchWorksWithoutMetricsAndFromSeveralBrokersAtOnce(t *testing.T)
 
 func TestMetricsStartAtZeroForEveryReason(t *testing.T) {
 	c := newCollector(&fakeDB{}, nil, prometheus.NewRegistry())
-	assert.Equal(t, 5, testutil.CollectAndCount(c.metrics.rejected), "a missing series would look like no problem")
+	assert.Equal(t, 6, testutil.CollectAndCount(c.metrics.rejected), "a missing series would look like no problem")
 }

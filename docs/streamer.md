@@ -33,7 +33,8 @@ The ID of a message is `<gpu_uuid>/<metric_name>/<time in microseconds>`. It is 
 |---|---|
 | A broker fails | The client tries another with the same IDs. Nothing is dropped. |
 | Every broker fails, or is slow, for longer than the publish time limit | The batch is **dropped** and counted in `streamer_readings_dropped_total`. The next pass carries fresher readings. One warning is logged when it starts, and one line when it ends. |
-| A streamer crashes | Its pod leaves the Service. The others recalculate on their next pass and take its GPUs, which takes up to one pass plus the few seconds that DNS holds the old list. On a kind cluster with a 10 s interval, after one streamer was deleted the rest and its replacement agreed again, owning all 247 GPUs, after about 11 s (one run, see [deployment.md](deployment.md#measured)). Readings due from its GPUs in that time are not sent. |
+| A pass reaches one interval before it has sent everything (for example every batch times out in turn) | The pass is **cut off**. Its readings all carry the time the pass started, so sending on would label old readings as current. What was not sent is dropped with `reason="pass_deadline"` and the next pass starts on time. |
+| A streamer crashes | Its pod leaves the Service. The others recalculate on their next pass and take its GPUs, which takes up to one pass plus the few seconds that DNS holds the old list. On a kind cluster with a 10 s interval, after one streamer was deleted the rest and its replacement agreed again, owning all 247 GPUs, after about 11 s (one run, see [deployment.md](deployment.md#measured)). Four forced kills on kind (08:42 to 08:46 UTC, at different points of the pass) left no GPU more than 15 s without a reading, so no readings were missing there either. |
 | DNS fails | The last list is kept. A streamer that has never had a list sends nothing. |
 | DNS does not list this streamer yet | It counts itself in and sends its share. A pod that has just started appears in DNS after a delay. |
 | A streamer is removed (scale down, rolling update) | It keeps sending its GPUs during a 40 s drain (preStop sleep) while the others see it gone, then stops. No GPU goes unsent ([below](#no-gaps-during-planned-scaling)). |
@@ -67,9 +68,9 @@ Each is a flag, and can also be an environment variable: `STREAMER_` plus the fl
 | Metric | Meaning |
 |---|---|
 | `streamer_readings_sent_total` | Readings a broker stored |
-| `streamer_readings_dropped_total{reason}` | Readings skipped: `timeout`, `rejected`, `error`, `encode`. Any increase means readings are missing |
+| `streamer_readings_dropped_total{reason}` | Readings skipped: `timeout`, `rejected`, `error`, `encode`, `pass_deadline`. Any increase means readings are missing |
 | `streamer_pass_duration_seconds` | Time to send one pass |
-| `streamer_pass_overruns_total` | Passes longer than the interval |
+| `streamer_pass_overruns_total` | Passes that ended later than the interval (one that reaches the limit counts too) |
 | `streamer_peers` | Streamers in the last list |
 | `streamer_handoff_gpus` | GPUs still sent only because they were given away at the last change. 0 when nothing is changing |
 | `streamer_owned_gpus`, `streamer_recorded_gpus` | GPUs this streamer sends, and all GPUs. The owned counts of all streamers should add up to the recorded count: more means duplicates, fewer means skipped GPUs |
@@ -116,7 +117,7 @@ Every point above turns a gap into a stretch where two streamers send the same G
 
 ### What is not covered
 
-- **A crash** still leaves the dead streamer's GPUs unsent until the others' DNS answer changes and their next pass runs (about 11 s measured once, up to about 40 s). Closing that needs faster detection, such as watching Kubernetes EndpointSlices instead of DNS, which adds a client-go dependency and RBAC rules. It is a future goal.
+- **A crash** has no drain. Four forced kills on kind left no gap, but one run per kill is not a guarantee: a GPU can still wait until the others' DNS answer changes and their next pass runs (about 11 s measured, up to about 40 s), and a node failure keeps a pod in the Service longer than a forced delete does (not tested). Faster detection would need something like watching Kubernetes EndpointSlices instead of DNS, which adds a client-go dependency and RBAC rules. It is a future goal.
 - **Fewer duplicates.** A shorter overlap, or a new streamer that waits for DNS before claiming GPUs, would send fewer copies but brings back short gaps. Telemetry favours the copies.
 
 ### Costs

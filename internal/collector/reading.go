@@ -21,6 +21,7 @@ const (
 	reasonBadValue     = "bad_value"     // the value is NaN or infinite
 	reasonBadTimestamp = "bad_timestamp" // the time is missing or too far ahead
 	reasonBadText      = "bad_text"      // text the database cannot store
+	reasonRefused      = "db_refused"    // the database refused this reading on its own
 )
 
 // Limits on what is accepted. They keep one broken streamer from filling the

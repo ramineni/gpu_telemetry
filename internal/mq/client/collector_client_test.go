@@ -316,6 +316,49 @@ func TestCollectorClientShutdownLetsTheHandlerFinish(t *testing.T) {
 	}
 }
 
+// A broker that leaves the list stops being fetched from, but its handler may
+// be in the middle of a database transaction. Shutdown must wait for it, as it
+// does for the handlers of brokers still in the list, because the caller closes
+// the database as soon as Run returns.
+func TestCollectorClientShutdownWaitsForTheHandlerOfABrokerThatLeft(t *testing.T) {
+	a := &stub{fetch: onceThenEmpty(batchOf("L", 10*time.Second, 3))} // the only broker with a batch
+	b := &stub{}
+	addrA, addrB := startStub(t, a), startStub(t, b)
+	r := &fakeResolver{}
+	r.set(nil, addrA, addrB)
+	started, release := make(chan struct{}), make(chan struct{})
+	rn := run(t, fastCollectorClient(t, r), func(context.Context, []Delivery) error {
+		close(started)
+		<-release
+		return nil
+	})
+	<-started
+	r.set(nil, addrB) // broker a leaves while its handler is working
+	require.Eventually(t, func() bool {
+		before := a.fetches.Load()
+		time.Sleep(3 * 30 * time.Millisecond) // a few refreshes
+		return a.fetches.Load() == before
+	}, 3*time.Second, tick, "the loop of the broker that left to stop fetching")
+
+	rn.cancel()
+	select {
+	case err := <-rn.done:
+		t.Fatalf("Run returned (%v) while the handler of a removed broker was still working", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-rn.done:
+		require.NoError(t, err)
+		rn.done <- nil
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after the handler finished")
+	}
+	if ack := a.lastAck(); ack == nil || ack.LogId != "L" {
+		t.Errorf("the finished batch was not acknowledged: %v", ack)
+	}
+}
+
 func TestCollectorClientShutdownCancelsHandlersAfterTheGracePeriod(t *testing.T) {
 	s := &stub{fetch: onceThenEmpty(batchOf("L", time.Minute, 3))}
 	started := make(chan struct{})

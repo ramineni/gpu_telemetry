@@ -159,6 +159,7 @@ ON CONFLICT DO NOTHING;
 - **A GPU row is updated only with newer data,** and only if its details changed or `last_seen` is over a minute old. This avoids rewriting the same rows constantly, and stops a delayed message from restoring an old hostname.
 - **Commit must wait for PostgreSQL's disk** (`synchronous_commit` stays on), because the broker may delete a message once it is acknowledged.
 - **Rejected messages:** unreadable, missing fields, a value that is not a finite number, or a timestamp more than an hour ahead. The collector logs the message ID, the reason and a shortened payload, counts it in a metric, and acknowledges it with the rest of the batch.
+- **A reading the database refuses by value** (SQLSTATE class 22, data exception, or 23, constraint violation) fails the batch's transaction. The collector then saves the batch one reading at a time, drops only the refused readings (counted as `db_refused` in `collector_messages_rejected_total`) and saves the rest. Other errors are not split: the whole batch is retried.
 - **Why not leave a bad message unacknowledged?** The batch is acknowledged as a whole, so the good messages would be retried with it, up to 10 times, and end up in the broker's dead-letter log too.
 - **Older than the retention period:** saved like any other, then removed by the next clean-up.
 
@@ -230,5 +231,5 @@ That is about 60 connections, under PostgreSQL's default limit of 100.
 | 5 | What makes a reading unique? | GPU, time and metric, not the message ID | A row cannot be traced back to its queue message |
 | 6 | Where do invalid messages go? | Logs and a metric, not a table | They cannot be replayed |
 | 7 | How are the tables created? | A separate `migrate` command, run once per install | One more step to run; in exchange the collectors need no right to create tables |
-| 8 | What does a save failure do? | The batch is left unacknowledged and redelivered | A batch the database always refuses would be retried 10 times, then moved to the broker's dead-letter log; the checks above are what prevent this |
+| 8 | What does a save failure do? | The batch is left unacknowledged and redelivered | A batch the database always refuses would be retried 10 times, then moved to the broker's dead-letter log; the checks above, and saving one reading at a time when the database refuses a value, are what prevent this |
 | 9 | When does a collector fetch? | Only while the database answers (checked at most once a second) | A short outage can delay a fetch by up to a second after recovery |

@@ -58,6 +58,11 @@ spec:
           args:
             - -data-dir=/data
             - -max-bytes={{ int64 .Values.broker.maxBytes }}
+          {{- with include "gpu-telemetry.goMemLimit" .Values.broker.resources.limits.memory }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+          {{- end }}
           ports:
             - { name: grpc, containerPort: 9000 }
             - { name: admin, containerPort: 9100 }

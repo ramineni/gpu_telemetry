@@ -109,8 +109,8 @@ func New(rec *Recording, peers PeerFinder, pub Publisher, opts Options) (*Stream
 }
 
 // Run sends a pass immediately and then one every Interval, until ctx ends. It
-// returns nil. A pass that takes longer than the interval delays the next one
-// instead of overlapping with it.
+// returns nil. A pass is cut off when it has run for one Interval (see
+// sendPass), so passes do not overlap and the next one starts on time.
 func (s *Streamer) Run(ctx context.Context) error {
 	ticker := time.NewTicker(s.opts.Interval)
 	defer ticker.Stop()
@@ -126,11 +126,25 @@ func (s *Streamer) Run(ctx context.Context) error {
 
 // sendPass sends every reading of the GPUs this streamer owns, stamped with the
 // time the pass started.
+//
+// A pass is given one Interval. Every reading in it carries the time the pass
+// started, so a pass that dragged on while the brokers were down (one timeout
+// per batch, 25 batches or more) would send readings minutes old, stamped as
+// current. At the limit the rest of the pass is dropped and counted, and the
+// next pass sends fresh readings. A pass that takes longer only because the
+// brokers are slow, but still succeeds, is not cut short unless it reaches
+// the limit, and is counted as an overrun.
 func (s *Streamer) sendPass(ctx context.Context) {
 	start := s.now()
 	s.refreshPeers(ctx)
 	if len(s.owned)+len(s.handoff) == 0 || ctx.Err() != nil {
 		return
+	}
+	passCtx, cancelPass := context.WithTimeout(ctx, s.opts.Interval)
+	defer cancelPass()
+	total := 0 // readings in this pass, to count what a cut-off pass leaves unsent
+	for _, i := range slices.Concat(s.owned, s.handoff) {
+		total += len(s.rec.GPUs[i].Metrics)
 	}
 
 	// Every reading of the pass has this time, cut to microseconds as the
@@ -145,7 +159,7 @@ func (s *Streamer) sendPass(ctx context.Context) {
 		if len(batch) == 0 {
 			return false
 		}
-		n, why, err := s.publish(ctx, batch)
+		n, why, err := s.publish(passCtx, batch)
 		sent += n
 		s.m.sentReadings(n)
 		if err != nil {
@@ -162,8 +176,14 @@ func (s *Streamer) sendPass(ctx context.Context) {
 		return false
 	}
 
+	cutOff := false
+gpus:
 	for _, i := range slices.Concat(s.owned, s.handoff) {
 		g := &s.rec.GPUs[i]
+		if passCtx.Err() != nil && ctx.Err() == nil {
+			cutOff = true
+			break gpus
+		}
 		for _, metric := range g.Metrics {
 			msg, err := encode(g, metric, at)
 			if err != nil {
@@ -177,10 +197,20 @@ func (s *Streamer) sendPass(ctx context.Context) {
 			}
 		}
 	}
-	if flush() {
-		return
+	if cutOff {
+		// Everything not sent or dropped yet, including the batch being built.
+		left := total - sent - dropped
+		dropped += left
+		s.m.droppedReadings(dropDeadline, left)
+		reason = dropDeadline
+		s.log.Warn("a pass reached its time limit; dropping the rest of it, the next pass sends fresh readings",
+			"limit", s.opts.Interval, "sent", sent, "dropped", left)
+	} else {
+		if flush() {
+			return
+		}
+		s.endHandoffPass() // a pass that was cut off has not handed over everything
 	}
-	s.endHandoffPass()
 
 	took := s.now().Sub(start)
 	overran := took > s.opts.Interval

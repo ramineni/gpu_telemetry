@@ -167,10 +167,10 @@ Why a loop per broker, and not one loop over all of them: a slow or dead broker 
 ### Protecting against database outages: `CanFetch`
 
 ```go
-CollectorClientOptions{ CanFetch: func(ctx context.Context) error { return db.PingContext(ctx) } }
+CollectorClientOptions{ CanFetch: database.check } // see cmd/collector
 ```
 
-Called before every fetch. If it returns an error, the loop waits and does not fetch. This matters because a fetched batch uses up one delivery attempt, and after 10 attempts the broker moves a message to its dead-letter log. Without this check, a database outage of a few minutes would dead-letter the backlog the queue exists to hold. The check stops collectors from fetching during an outage, so no attempts are used.
+Called before every fetch. If it returns an error, the loop waits and does not fetch. This matters because a fetched batch uses up one delivery attempt, and after 10 attempts the broker moves a message to its dead-letter log. Without this check, a database outage of a few minutes would dead-letter the backlog the queue exists to hold. The check stops collectors from fetching during an outage, so no attempts are used. In the collector it asks whether the database can take writes (a read-only standby fails it) and closes for a cooldown of 1 s, doubling to 30 s, after each batch that fails to save, to spread out the attempts that failures it cannot see (a full disk, a missing grant) would use up.
 
 ### Shutdown
 
@@ -287,6 +287,7 @@ Tests use stub brokers that return scripted gRPC codes, plus real in-process bro
 - `CanFetch` failing means no fetch is made
 - A dead broker does not block consumption from the others
 - Brokers added and removed at runtime start and stop loops
+- A removed broker's handler is still waited for at shutdown, so the caller can close its database safely after `Run` returns
 - `FAILED_PRECONDITION` on acknowledge drops it, and `UNAVAILABLE` is retried
 - Shutdown lets the handler finish, acknowledges, and returns nil
 

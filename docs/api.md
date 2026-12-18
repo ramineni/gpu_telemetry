@@ -79,7 +79,7 @@ Errors are `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc
 
 | Status | When | Retry? |
 |---|---|---|
-| `400` | A time that is not RFC 3339 or has no offset, `start_time` after `end_time`, `limit` outside 1 to 10000 or not a number, a cursor that was not issued by the API (or is of the other list) | No: fix the request |
+| `400` | A time that is not RFC 3339 or has no offset, `start_time` after `end_time`, `limit` outside 1 to 10000 or not a number, a cursor that was not issued by the API (or is of the other list), or a `uuid` or cursor holding a NUL byte, invalid UTF-8 or more than 256 bytes | No: fix the request |
 | `404` | `GET /api/v1/gpus/{uuid}/telemetry` for a `uuid` that is not in the database | No |
 | `503` | The database cannot be reached, or did not answer within the query timeout (default 5 s) | Yes, shortly. The cause is in the gateway's log and is not sent to the client |
 | `500` | A bug. The request is logged | |

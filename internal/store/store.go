@@ -80,5 +80,22 @@ func (db *TelemetryDB) Ping(ctx context.Context) error {
 	return nil
 }
 
+// CheckWritable reports whether the database can take writes: it is reachable
+// and is not a standby or in read-only mode. A collector uses it to decide
+// whether fetching makes sense, because a batch that cannot be saved still
+// uses up a delivery attempt, and Ping does not notice a read-only database.
+// It writes nothing. A full disk or a missing grant still goes unnoticed; the
+// collector's cooldown after failed batches covers those.
+func (db *TelemetryDB) CheckWritable(ctx context.Context) error {
+	var readOnly string
+	if err := db.pool.QueryRow(ctx, "SHOW transaction_read_only").Scan(&readOnly); err != nil {
+		return fmt.Errorf("store: check database: %w", err)
+	}
+	if readOnly != "off" {
+		return errors.New("store: database is read-only")
+	}
+	return nil
+}
+
 // Close waits for running queries to finish, then closes every connection.
 func (db *TelemetryDB) Close() { db.pool.Close() }

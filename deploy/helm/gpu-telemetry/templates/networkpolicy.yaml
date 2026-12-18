@@ -1,0 +1,48 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "gpu-telemetry.fullname" . -}}
+# The broker's gRPC port and PostgreSQL have no authentication (docs/design.md
+# leaves it out of scope), so the network is the only guard. Each policy lets
+# in only the components that need the port. The admin port stays open to
+# whoever scrapes metrics. A cluster whose network plugin does not enforce
+# NetworkPolicy ignores these objects.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- include "gpu-telemetry.labels" (dict "root" . "component" "broker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" (dict "root" . "component" "broker") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 9100 }]
+    - ports: [{ port: 9000 }]
+      from:
+        {{- range $component := list "streamer" "collector" }}
+        - podSelector:
+            matchLabels:
+              {{- include "gpu-telemetry.selectorLabels" (dict "root" $ "component" $component) | nindent 14 }}
+        {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-postgres
+  labels:
+    {{- include "gpu-telemetry.labels" (dict "root" . "component" "postgres") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gpu-telemetry.selectorLabels" (dict "root" . "component" "postgres") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 5432 }]
+      from:
+        {{- range $component := list "collector" "gateway" "migrate" "retention" }}
+        - podSelector:
+            matchLabels:
+              {{- include "gpu-telemetry.selectorLabels" (dict "root" $ "component" $component) | nindent 14 }}
+        {{- end }}
+{{- end }}

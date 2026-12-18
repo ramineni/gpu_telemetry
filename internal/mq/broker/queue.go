@@ -109,8 +109,9 @@ func (o *Options) setDefaults() error {
 // list points at it, in the order its lease will end.
 //
 // An entry that is acknowledged or set aside while leased is removed from the
-// map at once, but stays in the expiries list until it reaches the front. Its
-// leased flag is cleared so that it is then discarded instead of expiring.
+// map at once, but stays in the expiries list until it reaches the front or
+// the list is compacted (see compactExpiriesLocked). Its leased flag is cleared
+// so that it is then discarded instead of expiring.
 type entry struct {
 	offset   uint64
 	attempts uint32    // times it has been leased
@@ -142,7 +143,8 @@ type Queue struct {
 	cursor      uint64              // offsets below it have been handed out at least once
 	state       map[uint64]*entry   // messages handed out and not acknowledged
 	nLeased     int                 // entries with leased set
-	expiries    []*entry            // leased entries, oldest lease first
+	expiries    []*entry            // leased entries, oldest lease first, and stale ones
+	stale       int                 // entries in expiries with leased cleared
 	redeliver   []uint64            // expired messages, oldest first
 	quarantined map[uint64]struct{} // skipped because they cannot be read
 	changed     chan struct{}       // closed and replaced whenever a Fetch might succeed
@@ -398,6 +400,7 @@ func (q *Queue) expireLocked(now time.Time) (dead []uint64) {
 		}
 		q.expiries = q.expiries[1:]
 		if !e.leased {
+			q.stale--
 			continue
 		}
 		e.leased = false
@@ -419,9 +422,37 @@ func (q *Queue) forgetLocked(off uint64) {
 		if e.leased {
 			e.leased = false
 			q.nLeased--
+			q.stale++
+			q.compactExpiriesLocked()
 		}
 		delete(q.state, off)
 	}
+}
+
+// minStale is how many stale entries the expiries list may hold before it is
+// worth compacting, so that a queue with few leases does not compact on every
+// acknowledgement.
+const minStale = 1024
+
+// compactExpiriesLocked drops the stale entries from the expiries list once
+// they outnumber the live ones (and minStale). Without it an acknowledged
+// message stays in the list until its lease would have ended, so the list
+// would grow with the acknowledgement rate times the lease time, not with the
+// lease cap: tens of megabytes at the design's peak. Compacting only when stale
+// entries are the majority costs O(1) per acknowledgement on average, and keeps
+// the list at most twice the live entries plus minStale.
+func (q *Queue) compactExpiriesLocked() {
+	if q.stale <= max(q.nLeased, minStale) {
+		return
+	}
+	live := q.expiries[:0]
+	for _, e := range q.expiries {
+		if e.leased {
+			live = append(live, e)
+		}
+	}
+	clear(q.expiries[len(live):]) // let the dropped entries be collected
+	q.expiries, q.stale = live, 0
 }
 
 // load reads the leased messages from disk. It runs without the lock, so a
@@ -475,10 +506,24 @@ func (q *Queue) quarantine(off uint64, why string, err error) {
 	q.quarantined[off] = struct{}{}
 }
 
+// deadLetterChunkBytes bounds one append to the dead-letter log, so that a
+// large number of messages is stored in a few writes, each with one fsync,
+// instead of one write per message.
+const deadLetterChunkBytes = 1 << 20
+
 // deadLetter moves messages that used up their attempts to the dead-letter
 // log, then acknowledges them in the main log. They are stored first, so a
 // crash in between leaves a message in both logs, never in neither.
+//
+// It is not cancellable: by now the queue has forgotten these messages, so
+// giving up midway would leave them unacknowledged and never delivered again
+// until the broker restarts.
 func (q *Queue) deadLetter(offsets []uint64) {
+	var (
+		offs []uint64
+		recs [][]byte
+		size int
+	)
 	for _, off := range offsets {
 		if _, ok := q.log.Size(off); !ok {
 			continue // acknowledged in the meantime
@@ -491,36 +536,59 @@ func (q *Queue) deadLetter(offsets []uint64) {
 			q.quarantine(off, "cannot read message to dead-letter it", err)
 			continue
 		}
-		_, err = q.dead.Append(context.Background(), [][]byte{rec})
-		switch {
-		case err == nil:
-			q.deadLettered.Add(1)
-			q.lg.Warn("message gave up after too many attempts; moved to the dead-letter log",
-				"offset", off, "attempts", q.opts.MaxAttempts)
-		case errors.Is(err, wal.ErrFull):
-			// Blocking the main queue would be worse than losing this message.
-			q.deadDropped.Add(1)
-			q.lg.Error("dead-letter log is full; dropping message", "offset", off)
-		default:
-			q.quarantine(off, "cannot write to the dead-letter log", err)
-			continue
+		if len(recs) > 0 && size+len(rec) > deadLetterChunkBytes {
+			q.storeDeadLetters(offs, recs)
+			offs, recs, size = offs[:0], recs[:0], 0
 		}
-		q.mu.Lock()
-		q.log.Ack([]uint64{off})
-		q.notifyLocked()
-		q.mu.Unlock()
+		offs, recs, size = append(offs, off), append(recs, rec), size+len(rec)
 	}
+	q.storeDeadLetters(offs, recs)
+}
+
+// storeDeadLetters appends recs to the dead-letter log in one write and then
+// acknowledges their offsets in the main log. If the dead-letter log is full
+// they are acknowledged anyway: blocking the main queue would be worse than
+// losing them. If it fails otherwise they are set aside, so they stay on disk.
+func (q *Queue) storeDeadLetters(offs []uint64, recs [][]byte) {
+	if len(recs) == 0 {
+		return
+	}
+	_, err := q.dead.Append(context.Background(), recs)
+	switch {
+	case err == nil:
+		q.deadLettered.Add(uint64(len(offs)))
+		q.lg.Warn("messages gave up after too many attempts; moved to the dead-letter log",
+			"count", len(offs), "first_offset", offs[0], "attempts", q.opts.MaxAttempts)
+	case errors.Is(err, wal.ErrFull):
+		q.deadDropped.Add(uint64(len(offs)))
+		q.lg.Error("dead-letter log is full; dropping messages", "count", len(offs), "first_offset", offs[0])
+	default:
+		for _, off := range offs {
+			q.quarantine(off, "cannot write to the dead-letter log", err)
+		}
+		return
+	}
+	q.mu.Lock()
+	q.log.Ack(offs)
+	q.notifyLocked()
+	q.mu.Unlock()
 }
 
 // Ack marks messages as done and returns how many were newly acknowledged. It
 // is accepted even if the lease has expired, because the work was finished.
-// Offsets that are unknown or already done are ignored.
+// Offsets that are unknown or already done are ignored. More offsets than
+// MaxBatchMessages is refused with ErrInvalid.
 //
 // logID must be the value of LogID, so that an Ack meant for a log that has
 // since been replaced is refused instead of removing the wrong message.
 func (q *Queue) Ack(logID string, offsets []uint64) (int, error) {
 	if logID != q.id {
 		return 0, ErrWrongLog
+	}
+	// Every offset is looked up under the lock, so an unbounded list would stall
+	// every fetch and publish. A collector never acknowledges more than it fetched.
+	if len(offsets) > q.opts.MaxBatchMessages {
+		return 0, fmt.Errorf("%w: %d offsets, limit is %d", ErrInvalid, len(offsets), q.opts.MaxBatchMessages)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()

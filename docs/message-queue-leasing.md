@@ -262,7 +262,7 @@ These are real advantages, and the answer changes if any of them matter:
 
 - **No ordering.** Two readings of one GPU can be saved in either order. Harmless because of the timestamp sort, but not suitable for anything that depends on arrival order.
 - **No locality.** A collector can't keep per-GPU state.
-- **Broker bookkeeping.** The broker tracks each leased message in memory (capped at 50,000) instead of one position per partition.
+- **Broker bookkeeping.** The broker tracks each leased message in memory (capped at 50,000) instead of one position per partition. The list of lease deadlines also holds acknowledged messages that sit behind an older lease; it is compacted when they outnumber the live ones, so it stays within twice the cap plus about a thousand entries. An `Ack` may name at most as many offsets as a `Fetch` can return (1,000 by default), because each one is handled while the queue is locked.
 - **Timeout tuning.** A lease that is too short causes duplicates, and one that is too long delays redelivery after a crash.
 
 ### If ordering is needed later
@@ -293,12 +293,13 @@ sequenceDiagram
 - **Order matters:** the message is stored in the dead-letter log and flushed before it is acknowledged in the main log. A crash in between leaves it in both, never in neither.
 - **Where it goes:** a second disk log (the same `wal` package) in a `dead/` folder beside the main one, with its own limit of 64 MiB. Operators can inspect or replay it by hand. It never delivers to collectors.
 - **If it is full:** the message is dropped, an error is logged and a metric is counted. Letting the dead-letter log block the main queue would be worse.
-- **Visible:** metrics count dead-lettered messages and the log's size. A warning is logged for each.
+- **Batched:** messages that give up together are written in chunks of up to 1 MiB, one fsync per chunk, not one per message, so a large backlog giving up at once does not hold a `Fetch` call for minutes.
+- **Visible:** metrics count dead-lettered messages and the log's size. A warning is logged for each chunk.
 - **Different from messages the collector rejects:** the collector logs, counts and acknowledges a message it cannot use, so it never reaches this log. The broker's log holds messages that never got acknowledged, for whatever reason.
 
 **Risk to watch: a database outage must not cause dead-lettering.** If the database is down, a collector that keeps fetching would let leases expire, and every message would reach 10 attempts in about 5 minutes (10 leases of 30 s). That would throw away the buffering the queue exists for. The plan is:
 
-1. The collector stops fetching while the database is unreachable, so no leases are taken during an outage.
+1. The collector stops fetching while the database cannot take writes, so no leases are taken during an outage. It checks that the database is reachable and not read-only (`SHOW transaction_read_only`), and after a batch fails to save it also stays closed for 1 s, doubling to 30 s with each further failure. The cooldown covers failures that the check cannot see, such as a full disk or a missing grant: ten attempts then take minutes, which is time to notice `collector_save_errors_total`.
 2. Messages already fetched when the outage starts each use one attempt, which the 10-attempt limit tolerates.
 3. A `Release` call, which would return messages to the queue without using an attempt, is not included. It is listed under Future Goals, and the API stays at three calls.
 

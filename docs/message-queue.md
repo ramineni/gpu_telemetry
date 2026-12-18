@@ -78,7 +78,7 @@ message AckRequest     { string log_id = 1; repeated uint64 offsets = 2; }
 - **Checkpoint:** acknowledgement bits are saved every second and on shutdown, by writing a temporary file and renaming it. A crash redelivers at most roughly the last second of acknowledged messages, plus any that were in flight.
 
 **Recovery on startup**
-- **Damaged record in the newest segment:** truncate there and log how many bytes were dropped. This is the normal result of a crash mid-write.
+- **Damaged record in the newest segment:** truncate there and log how many bytes were dropped. This is the normal result of a crash mid-write. A crash can tear only the group commit being flushed, which is at most 8 MiB (a 4 MiB group plus the request that crossed the line, which `Append` limits to 4 MiB). If more than that would be dropped, the damage is in the middle of confirmed data, and the log refuses to start, as for an older segment.
 - **Damage in an older segment:** refuse to start, with a clear error. Those records were already confirmed, so dropping them silently would hide data loss.
 - **Missing or damaged checkpoint:** treat everything as unacknowledged and redeliver. This is safe because the database removes duplicates.
 

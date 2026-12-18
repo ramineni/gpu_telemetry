@@ -68,6 +68,14 @@ type object struct {
 				Template podTemplate `yaml:"template"`
 			} `yaml:"spec"`
 		} `yaml:"jobTemplate"`
+		Ingress []struct {
+			Ports []struct{ Port int } `yaml:"ports"`
+			From  []struct {
+				PodSelector struct {
+					MatchLabels map[string]string `yaml:"matchLabels"`
+				} `yaml:"podSelector"`
+			} `yaml:"from"`
+		} `yaml:"ingress"`
 		VolumeClaimTemplates []struct {
 			Metadata struct{ Name string } `yaml:"metadata"`
 			Spec     struct {
@@ -224,6 +232,77 @@ func TestRenderedChartHasEveryPart(t *testing.T) {
 	assert.Equal(t, []string{"telemetry-migrate-1"}, kinds["Job"])
 	assert.Equal(t, []string{"telemetry-database"}, kinds["Secret"])
 	assert.ElementsMatch(t, []string{"telemetry-broker", "telemetry-gateway", "telemetry-postgres", "telemetry-streamer"}, kinds["Service"])
+	assert.ElementsMatch(t, []string{"telemetry-broker", "telemetry-postgres"}, kinds["NetworkPolicy"])
+}
+
+// The broker and PostgreSQL have no passwords on the wire protocol the brokers
+// speak, so the network policies are the guard: only the listed components may
+// reach the data ports, and they can be switched off for a cluster that does
+// not enforce them.
+func TestNetworkPoliciesAdmitOnlyTheComponentsThatNeedThePort(t *testing.T) {
+	fromComponents := func(o object, port int) (components []string, found bool) {
+		for _, rule := range o.Spec.Ingress {
+			for _, p := range rule.Ports {
+				if p.Port != port {
+					continue
+				}
+				found = true
+				for _, f := range rule.From {
+					components = append(components, f.PodSelector.MatchLabels["app.kubernetes.io/component"])
+				}
+			}
+		}
+		return components, found
+	}
+	policies := map[string]object{}
+	for _, o := range render(t) {
+		if o.Kind == "NetworkPolicy" {
+			policies[o.Metadata.Name] = o
+		}
+	}
+	got, ok := fromComponents(policies["telemetry-broker"], 9000)
+	assert.True(t, ok)
+	assert.ElementsMatch(t, []string{"streamer", "collector"}, got)
+	got, ok = fromComponents(policies["telemetry-postgres"], 5432)
+	assert.True(t, ok)
+	assert.ElementsMatch(t, []string{"collector", "gateway", "migrate", "retention"}, got)
+
+	for _, o := range render(t, "networkPolicy.enabled=false") {
+		assert.NotEqual(t, "NetworkPolicy", o.Kind)
+	}
+}
+
+// Without GOMEMLIMIT the Go runtime collects garbage only when the heap doubles,
+// which can pass the container's limit and get the pod killed. It is 90% of the limit.
+func TestLongRunningGoComponentsSetTheirMemoryLimit(t *testing.T) {
+	want := map[string]string{ // Deployment or StatefulSet -> GOMEMLIMIT, from the default limits
+		"telemetry-broker": "460MiB", "telemetry-collector": "230MiB",
+		"telemetry-gateway": "230MiB", "telemetry-streamer": "230MiB",
+	}
+	got := map[string]string{}
+	for _, o := range render(t) {
+		if _, ok := want[o.Metadata.Name]; !ok || o.pod() == nil {
+			continue
+		}
+		for _, e := range o.pod().Spec.Containers[0].Env {
+			if e.Name == "GOMEMLIMIT" {
+				got[o.Metadata.Name] = e.Value
+			}
+		}
+	}
+	assert.Equal(t, want, got)
+
+	for _, o := range render(t, "gateway.resources.limits.memory=1Gi") {
+		if o.Metadata.Name == "telemetry-gateway" && o.Kind == "Deployment" {
+			var limit string
+			for _, e := range o.pod().Spec.Containers[0].Env {
+				if e.Name == "GOMEMLIMIT" {
+					limit = e.Value
+				}
+			}
+			assert.Equal(t, "921MiB", limit)
+		}
+	}
 }
 
 // Every flag and environment variable the chart sets must exist in the real
@@ -245,6 +324,9 @@ func TestChartSettingsMatchTheBinaries(t *testing.T) {
 				checked++
 			}
 			for _, e := range c.Env {
+				if e.Name == "GOMEMLIMIT" {
+					continue // read by the Go runtime, not by a flag
+				}
 				// The binaries read PREFIX_FLAG_NAME, where PREFIX is the
 				// component's own name, except the broker's.
 				prefix := strings.ToUpper(comp) + "_"

@@ -25,8 +25,19 @@ import (
 	"gputelemetry/internal/version"
 )
 
-// databaseCheckTimeout limits one reachability check of the database.
+// databaseCheckTimeout limits one check of the database.
 const databaseCheckTimeout = 2 * time.Second
+
+// The gate closes for databaseCooldownMin after a batch fails to save, doubling
+// with each further failure up to databaseCooldownMax. The check of the
+// database catches an unreachable or read-only database; the cooldown covers
+// what it cannot see (a full disk, a missing grant, a schema mismatch) by
+// spreading out the delivery attempts those failures use up. Ten attempts then
+// take minutes, not seconds, which is time to notice collector_save_errors_total.
+const (
+	databaseCooldownMin = time.Second
+	databaseCooldownMax = 30 * time.Second
+)
 
 // databaseCheckAge is how long a successful check is trusted. Without it every
 // fetch, hundreds a second at peak, would start with a round trip to the database.
@@ -72,7 +83,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(admi
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
-	database := newDatabaseCheck(db.Ping, databaseCheckTimeout, databaseCheckAge)
+	database := newDatabaseCheck(db.CheckWritable, databaseCheckTimeout, databaseCheckAge)
 
 	reg := observability.NewRegistry()
 	var resolver client.Resolver
@@ -86,8 +97,8 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(admi
 		FetchWait:     cfg.FetchWait,
 		ShutdownGrace: cfg.ShutdownGrace,
 		// A fetched batch uses up one delivery attempt, and the broker gives up
-		// on a message after ten. Not fetching while the database is down keeps
-		// an outage from using them up.
+		// on a message after ten. Not fetching while the database cannot take
+		// writes, or while saves keep failing, keeps an outage from using them up.
 		CanFetch: database.check,
 		Logger:   logger,
 		Metrics:  client.NewMetrics(reg),
@@ -106,13 +117,13 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(admi
 	adminDone := make(chan error, 1)
 	go func() {
 		adminDone <- observability.ServeAdmin(adminCtx, adminListener,
-			observability.AdminHandler(reg, func() error { return database.check(context.Background()) }))
+			observability.AdminHandler(reg, func() error { return database.probe(context.Background()) }))
 	}()
 
 	runCtx, stopRun := context.WithCancel(ctx)
 	defer stopRun()
 	queueDone := make(chan error, 1)
-	go func() { queueDone <- queue.Run(runCtx, saver.HandleBatch) }()
+	go func() { queueDone <- queue.Run(runCtx, database.watch(saver.HandleBatch)) }()
 	logger.Info("collector is ready", "admin", adminListener.Addr().String())
 	if onReady != nil {
 		onReady(adminListener.Addr().String())
@@ -154,26 +165,46 @@ func exitedEarly(name string, err error) error {
 	return fmt.Errorf("%s exited before shutdown: %w", name, err)
 }
 
-// databaseCheck asks whether the database is reachable, and remembers a
-// success for a short time. Failures are not remembered: the next caller asks
-// again, so recovery is noticed at once. Concurrent callers share one check.
+// databaseCheck decides whether the collector may fetch. It asks the database
+// whether it can take writes, and remembers a success for a short time.
+// Failures are not remembered: the next caller asks again, so recovery is
+// noticed at once. Concurrent callers share one check.
+//
+// It also hears how batches end (watch). After a batch fails to save it keeps
+// the gate closed for a cooldown that grows with repeated failures, even if
+// the database answers, because some failures leave it answering.
 type databaseCheck struct {
 	ping    func(context.Context) error
 	timeout time.Duration
 	maxAge  time.Duration
 
-	mu     sync.Mutex
-	okAt   time.Time
-	flight singleflight.Group
-	now    func() time.Time
+	mu          sync.Mutex
+	okAt        time.Time
+	closedUntil time.Time     // the gate stays closed until then
+	cooldown    time.Duration // length of the current closure; zero when saves work
+	flight      singleflight.Group
+	now         func() time.Time
 }
 
 func newDatabaseCheck(ping func(context.Context) error, timeout, maxAge time.Duration) *databaseCheck {
 	return &databaseCheck{ping: ping, timeout: timeout, maxAge: maxAge, now: time.Now}
 }
 
-// check returns nil if the database answered recently, and otherwise asks it.
+// check is the gate for fetching. It returns nil if the database can take
+// writes and no save failed recently.
 func (d *databaseCheck) check(ctx context.Context) error {
+	d.mu.Lock()
+	until, now := d.closedUntil, d.now()
+	d.mu.Unlock()
+	if now.Before(until) {
+		return fmt.Errorf("a batch failed to save; waiting until %s", until.Format(time.TimeOnly))
+	}
+	return d.probe(ctx)
+}
+
+// probe returns nil if the database answered recently, and otherwise asks it.
+// It is what /readyz reports: the database itself, not the cooldown.
+func (d *databaseCheck) probe(ctx context.Context) error {
 	d.mu.Lock()
 	fresh := d.now().Sub(d.okAt) < d.maxAge
 	d.mu.Unlock()
@@ -193,4 +224,38 @@ func (d *databaseCheck) check(ctx context.Context) error {
 		return nil, nil
 	})
 	return err
+}
+
+// watch wraps the batch handler so that the check hears how each batch ended.
+func (d *databaseCheck) watch(h client.Handler) client.Handler {
+	return func(ctx context.Context, batch []client.Delivery) error {
+		err := h(ctx, batch)
+		if err != nil {
+			d.batchFailed()
+		} else {
+			d.batchSucceeded()
+		}
+		return err
+	}
+}
+
+// batchFailed closes the gate and forgets the last success. Batches already in
+// flight when the gate closed fail together; they count as one failure.
+func (d *databaseCheck) batchFailed() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.now()
+	d.okAt = time.Time{}
+	if now.Before(d.closedUntil) {
+		return
+	}
+	d.cooldown = min(max(2*d.cooldown, databaseCooldownMin), databaseCooldownMax)
+	d.closedUntil = now.Add(d.cooldown)
+}
+
+// batchSucceeded opens the gate and resets the cooldown.
+func (d *databaseCheck) batchSucceeded() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cooldown, d.closedUntil = 0, time.Time{}
 }

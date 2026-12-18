@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -43,12 +44,21 @@ func TestBadCursorsAreRefused(t *testing.T) {
 		"empty metric":       enc("1234|"),
 		"time is not number": enc("soon|M"),
 		"time too large":     enc("99999999999999999999|M"),
+		"time after 9999":    enc("900000000000000000|M"),
+		"time before year 1": enc("-62135596800000001|M"),
+		"NUL in metric":      enc("1234|M\x00"),
+		"metric not UTF-8":   enc("1234|M\xff"),
+		"metric too long":    enc("1234|" + strings.Repeat("m", 257)),
 	} {
 		_, err := decodeReadingCursor(c)
 		assert.ErrorIs(t, err, errBadCursor, name)
 	}
 	_, err := decodeGPUCursor("!!!")
 	assert.ErrorIs(t, err, errBadCursor)
-	_, err = decodeGPUCursor("AA")
+	_, err = decodeGPUCursor("QQ")
 	assert.NoError(t, err, "any non-empty text is a possible UUID")
+	for name, uuid := range map[string]string{"NUL": "GPU\x00", "not UTF-8": "GPU-\xff", "too long": strings.Repeat("u", 257)} {
+		_, err = decodeGPUCursor(enc(uuid))
+		assert.ErrorIs(t, err, errBadCursor, name)
+	}
 }

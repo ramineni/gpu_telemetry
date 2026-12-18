@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"gputelemetry/internal/mq/client"
 	mqv1 "gputelemetry/proto/mq/v1"
 )
 
@@ -86,6 +87,60 @@ func TestDatabaseCheckTrustsASuccessBrieflyButNeverAFailure(t *testing.T) {
 	assert.EqualValues(t, 3, calls.Load(), "a failure is asked again every time, so recovery is noticed at once")
 
 	failing.Store(false)
+	require.NoError(t, d.check(context.Background()))
+}
+
+// Some failures leave the database answering (a full disk, a missing grant),
+// so after a failed batch the gate must close on its own, for longer each
+// time, and reopen at once after a batch that saves.
+func TestDatabaseCheckClosesAfterAFailedBatchAndBacksOff(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := newDatabaseCheck(func(context.Context) error { return nil }, time.Second, 0)
+	d.now = func() time.Time { return now }
+	ctx := context.Background()
+	require.NoError(t, d.check(ctx))
+
+	d.batchFailed()
+	require.Error(t, d.check(ctx), "the database answers, but a batch just failed")
+	require.NoError(t, d.probe(ctx), "readiness reports the database, not the cooldown")
+	now = now.Add(databaseCooldownMin)
+	require.NoError(t, d.check(ctx), "the first cooldown is short")
+
+	d.batchFailed()
+	d.batchFailed() // a second batch in flight at the same time counts once
+	now = now.Add(databaseCooldownMin)
+	require.Error(t, d.check(ctx), "the second cooldown is twice as long")
+	now = now.Add(databaseCooldownMin)
+	require.NoError(t, d.check(ctx))
+
+	for range 10 {
+		now = now.Add(databaseCooldownMax)
+		d.batchFailed()
+	}
+	now = now.Add(databaseCooldownMax - time.Second)
+	require.Error(t, d.check(ctx))
+	now = now.Add(time.Second)
+	require.NoError(t, d.check(ctx), "the cooldown never exceeds its maximum")
+
+	d.batchFailed()
+	d.batchSucceeded()
+	require.NoError(t, d.check(ctx), "a batch that saves reopens the gate")
+	d.batchFailed()
+	now = now.Add(databaseCooldownMin)
+	require.NoError(t, d.check(ctx), "and the next cooldown starts short again")
+}
+
+func TestDatabaseCheckWatchReportsEachBatchResult(t *testing.T) {
+	d := newDatabaseCheck(func(context.Context) error { return nil }, time.Second, 0)
+	fail := errors.New("disk full")
+	var result error
+	h := d.watch(func(context.Context, []client.Delivery) error { return result })
+
+	result = fail
+	require.ErrorIs(t, h(context.Background(), nil), fail)
+	require.Error(t, d.check(context.Background()))
+	result = nil
+	require.NoError(t, h(context.Background(), nil))
 	require.NoError(t, d.check(context.Background()))
 }
 

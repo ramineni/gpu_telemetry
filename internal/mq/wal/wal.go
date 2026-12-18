@@ -32,7 +32,8 @@ import (
 var (
 	// ErrFull means the log is at its disk limit. Acknowledging frees space.
 	ErrFull = errors.New("wal: disk limit reached")
-	// ErrTooLarge means a batch can never fit in a segment.
+	// ErrTooLarge means a batch is larger than a segment, or larger than a group
+	// commit (4 MiB), whichever is smaller.
 	ErrTooLarge = errors.New("wal: batch too large")
 	// ErrClosed means the log has been closed.
 	ErrClosed = errors.New("wal: closed")
@@ -46,6 +47,13 @@ var (
 
 // maxGroupBytes stops a group commit from growing without limit.
 const maxGroupBytes = 4 << 20
+
+// maxTornBytes is the most that a crash can leave half-written at the end of
+// the newest segment. Only the group being flushed can be torn, and a group is
+// at most maxGroupBytes plus the request that crossed that line, which Append
+// limits to maxGroupBytes. Recovery drops a damaged tail up to this size; more
+// than that is damage in the middle of confirmed data, which it must not hide.
+const maxTornBytes = 2 * maxGroupBytes
 
 // idLen is the length of a hex-encoded log ID.
 const idLen = 32
@@ -279,6 +287,13 @@ func (l *Log) loadSegment(base uint64, newest bool) (*segment, error) {
 		if !newest {
 			return nil, fmt.Errorf("%w: %s at byte %d", ErrCorrupt, path, s.size)
 		}
+		if dropped := info.Size() - s.size; dropped > maxTornBytes {
+			// A crash cannot tear this much, so this is damage in the middle
+			// of the segment. Dropping it would silently lose confirmed
+			// messages, the same reason an older segment refuses to open.
+			return nil, fmt.Errorf("%w: %s at byte %d, %d bytes after it would be dropped (a crash tears at most %d)",
+				ErrCorrupt, path, s.size, dropped, maxTornBytes)
+		}
 		l.log.Warn("dropping incomplete data at the end of the log",
 			"segment", path, "position", s.size, "dropped_bytes", info.Size()-s.size)
 		err = errors.Join(s.f.Truncate(s.size), s.f.Sync())
@@ -326,7 +341,7 @@ func (l *Log) Append(ctx context.Context, payloads [][]byte) (uint64, error) {
 	for _, p := range payloads {
 		r.bytes += headerSize + int64(len(p))
 	}
-	if r.bytes > l.opts.SegmentBytes {
+	if r.bytes > min(l.opts.SegmentBytes, maxGroupBytes) {
 		return 0, ErrTooLarge
 	}
 	// Check first: select picks at random when several cases are ready.

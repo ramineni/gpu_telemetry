@@ -177,6 +177,13 @@ func TestBadRequestsGet400AndNeverReachTheDatabase(t *testing.T) {
 		{"limit not a number", "/api/v1/gpus/GPU-a/telemetry?limit=many"},
 		{"cursor garbage", "/api/v1/gpus/GPU-a/telemetry?cursor=!!!"},
 		{"cursor of the wrong kind", "/api/v1/gpus/GPU-a/telemetry?cursor=" + encodeGPUCursor("GPU-a")},
+		// PostgreSQL refuses these as text, which must not look like an outage.
+		{"uuid with a NUL byte", "/api/v1/gpus/GPU-a%00b/telemetry"},
+		{"uuid that is not UTF-8", "/api/v1/gpus/GPU-%ff/telemetry"},
+		{"uuid too long", "/api/v1/gpus/" + strings.Repeat("a", 300) + "/telemetry"},
+		{"cursor with a NUL byte", "/api/v1/gpus/GPU-a/telemetry?cursor=" + encodeGPUCursor("1234|M\x00")},
+		{"cursor time out of range", "/api/v1/gpus/GPU-a/telemetry?cursor=" + encodeGPUCursor("900000000000000000|M")},
+		{"gpu cursor with a NUL byte", "/api/v1/gpus?cursor=" + encodeGPUCursor("GPU-a\x00")},
 		{"gpu limit zero", "/api/v1/gpus?limit=0"},
 		{"gpu limit too large", "/api/v1/gpus?limit=10001"},
 		{"gpu cursor garbage", "/api/v1/gpus?cursor=!!!"},

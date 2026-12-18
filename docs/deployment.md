@@ -88,7 +88,9 @@ Every pod, checked by `test/chart` on every render:
 - has a **read-only root file system** (PostgreSQL excepted: it writes its socket and pid files);
 - has memory requests and limits. CPU has requests but no limit, because a limit throttles a busy process even when the node has idle CPU.
 
-Broker volumes are made writable for the image's user by `fsGroup: 65532`, and PostgreSQL's by `fsGroup: 70`. Not included: network policies, a service mesh, pod security admission labels on the namespace.
+Broker volumes are made writable for the image's user by `fsGroup: 65532`, and PostgreSQL's by `fsGroup: 70`. Every Go container gets `GOMEMLIMIT` at 90% of its memory limit, so that the runtime collects garbage before the kernel kills the pod.
+
+The broker's gRPC port and PostgreSQL have no authentication, so `networkPolicy.enabled` (on by default) adds two NetworkPolicies: only streamers and collectors reach the brokers' port 9000, and only collectors, the gateway, the migrate Job and the retention Job reach PostgreSQL. Admin ports stay open for metrics. They have an effect only on a cluster whose network plugin enforces them. Not included: a service mesh, pod security admission labels on the namespace.
 
 ## Settings
 

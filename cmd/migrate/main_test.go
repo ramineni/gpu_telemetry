@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -34,6 +36,42 @@ func TestRunFailsWithinTheTimeoutWhenTheDatabaseIsDown(t *testing.T) {
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 10*time.Second)
 	assert.NotContains(t, err.Error(), "s3cret")
+}
+
+// A new install starts the database and the migration together; the migration
+// must wait for it, not fail on the first refused connection.
+func TestWaitUntilReachableRetriesUntilTheDatabaseAnswers(t *testing.T) {
+	tests := map[string]struct {
+		failures int
+		wantErr  bool
+	}{
+		"up at once":           {failures: 0},
+		"up after three tries": {failures: 3},
+		"never up":             {failures: 1 << 30, wantErr: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // fake time: the waits cost nothing
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				tries := 0
+				ping := func(context.Context) error {
+					if tries++; tries <= tc.failures {
+						return errors.New("connection refused")
+					}
+					return nil
+				}
+				err := waitUntilReachable(ctx, ping, slog.New(slog.DiscardHandler), waitMin, waitMax)
+				if tc.wantErr {
+					require.ErrorContains(t, err, "connection refused", "the cause stays visible")
+					assert.Greater(t, tries, 3)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.failures+1, tries)
+			})
+		})
+	}
 }
 
 // storetest.New has already migrated its schema, so this is the "run it again" case.

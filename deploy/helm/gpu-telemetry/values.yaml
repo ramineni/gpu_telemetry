@@ -10,6 +10,12 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
+networkPolicy:
+  # Let only the streamers and collectors reach the brokers, and only the
+  # collectors, gateway, migrate Job and retention Job reach PostgreSQL. Needs a
+  # network plugin that enforces NetworkPolicy.
+  enabled: true
+
 postgres:
   # Used by the PostgreSQL pod and by the pod that waits for the tables.
   image: postgres:17-alpine

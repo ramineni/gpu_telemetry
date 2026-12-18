@@ -257,6 +257,71 @@ func TestDamagedOlderSegmentRefusesToOpen(t *testing.T) {
 	wantPending(t, mustOpen(t, o), 0, 1)
 }
 
+// A crash can tear only the last group commit, so damage far before the end of
+// the newest segment is bit rot in confirmed data. Open must refuse it instead
+// of dropping everything after it.
+func TestDamageFarFromTheEndOfTheNewestSegmentRefusesToOpen(t *testing.T) {
+	tests := map[string]struct {
+		flipAt  int64 // byte to damage, counted from the start of the segment
+		corrupt bool  // whether Open must refuse
+	}{
+		"early in the segment":         {flipAt: headerSize + 10, corrupt: true},
+		"within the last group commit": {flipAt: -1, corrupt: false}, // set below: near the end
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			o := testOptions(t.TempDir())
+			o.SegmentBytes = 16 << 20
+			o.MaxBytes = 64 << 20
+			l := mustOpen(t, o)
+			big := bytes.Repeat([]byte("x"), 1<<20)
+			for range 10 { // about 10 MiB, more than a crash can tear
+				if _, err := l.Append(context.Background(), [][]byte{big}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustClose(t, l)
+			path := segmentPath(o.Dir, 0)
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := tc.flipAt
+			if at < 0 {
+				at = int64(len(b)) - 100
+			}
+			b[at] ^= 0xff
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			l, err = Open(o)
+			if tc.corrupt {
+				if !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("Open = %v, want ErrCorrupt", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Open = %v, want the torn tail dropped", err)
+			}
+			wantPending(t, l, 0, 1, 2, 3, 4, 5, 6, 7, 8)
+			mustClose(t, l)
+		})
+	}
+}
+
+func TestAppendRefusesABatchLargerThanAGroupCommit(t *testing.T) {
+	o := testOptions(t.TempDir())
+	o.SegmentBytes = 16 << 20
+	o.MaxBytes = 64 << 20
+	l := mustOpen(t, o)
+	defer mustClose(t, l)
+	_, err := l.Append(context.Background(), [][]byte{make([]byte, maxGroupBytes)})
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Append = %v, want ErrTooLarge", err)
+	}
+}
+
 func TestOpenRemovesLeftoverTempFiles(t *testing.T) {
 	o := testOptions(t.TempDir())
 	mustClose(t, mustOpen(t, o))

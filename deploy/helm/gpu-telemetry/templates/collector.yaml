@@ -57,6 +57,10 @@ spec:
           env:
             - name: COLLECTOR_DATABASE_URL
               valueFrom: { secretKeyRef: { name: {{ include "gpu-telemetry.secretName" . }}, key: collector-url } }
+            {{- with include "gpu-telemetry.goMemLimit" .Values.collector.resources.limits.memory }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
           ports:
             - { name: admin, containerPort: 9100 }
           {{- include "gpu-telemetry.probes" . | nindent 10 }}

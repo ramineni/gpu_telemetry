@@ -41,7 +41,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 	}
 	// Start every reason at zero, so that "no rejections" shows as 0, not as missing.
-	for _, r := range []string{reasonUnreadable, reasonMissingField, reasonBadValue, reasonBadTimestamp, reasonBadText} {
+	for _, r := range []string{reasonUnreadable, reasonMissingField, reasonBadValue, reasonBadTimestamp, reasonBadText, reasonRefused} {
 		m.rejected.WithLabelValues(r)
 	}
 	reg.MustRegister(m.received, m.rejected, m.saved, m.duplicates, m.saveErrors, m.saveDuration)

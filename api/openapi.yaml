@@ -233,6 +233,7 @@ paths:
             description: The GPU's uuid, as listed by /api/v1/gpus.
             examples:
               - GPU-5fd4f087-86f3-7a43-b711-4771313afc50
+            maxLength: 256
             type: string
         - description: Earliest reading to return, inclusive (RFC 3339). Without it, readings from the beginning. Ignored when cursor is set, because the cursor already lies inside the range.
           explode: false

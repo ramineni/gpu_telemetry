@@ -69,3 +69,18 @@ readinessProbe:
   periodSeconds: 5
   failureThreshold: 2
 {{- end -}}
+
+{{/*
+GOMEMLIMIT for a container, 90% of its memory limit, so that the Go runtime
+collects garbage before the kernel kills the pod. Call with the limit, for
+example "512Mi". It prints nothing for a limit it cannot read (only Mi and Gi
+are understood), and then the variable is not set.
+*/}}
+{{- define "gpu-telemetry.goMemLimit" -}}
+{{- $limit := toString . -}}
+{{- if hasSuffix "Gi" $limit -}}
+{{- printf "%dMiB" (int (mulf (float64 (trimSuffix "Gi" $limit)) 921.6)) -}}
+{{- else if hasSuffix "Mi" $limit -}}
+{{- printf "%dMiB" (int (mulf (float64 (trimSuffix "Mi" $limit)) 0.9)) -}}
+{{- end -}}
+{{- end -}}

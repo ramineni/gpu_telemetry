@@ -262,6 +262,82 @@ func TestAckIgnoresUnknownAndRepeatedOffsets(t *testing.T) {
 	})
 }
 
+func TestAckOfMoreThanABatchIsRefusedAndChangesNothing(t *testing.T) {
+	run(t, nil, func(e *env) { // the batch limit is 1,000
+		e.publish(0, 1200)
+		ds := e.fetch(1000)
+		tests := map[string]struct {
+			offsets []uint64
+			wantErr bool
+		}{
+			"as many as a batch": {offsets: offsets(ds[:5]), wantErr: false},
+			"one more":           {offsets: make([]uint64, 1001), wantErr: true},
+			"a million":          {offsets: make([]uint64, 1_000_000), wantErr: true},
+		}
+		for name, tc := range tests {
+			n, err := e.q.Ack(e.q.LogID(), tc.offsets)
+			if tc.wantErr != (err != nil) || tc.wantErr && !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%s: Ack = %d, %v; want an ErrInvalid error: %v", name, n, err, tc.wantErr)
+			}
+		}
+		if st := e.q.Stats(); st.Pending != 1195 || st.Leased != 995 {
+			t.Fatalf("stats = %+v, want 1195 pending and 995 leased: only the valid Ack took effect", st)
+		}
+	})
+}
+
+// An acknowledged lease stays in the expiries list until it reaches the front.
+// While one older lease is held, say by a stalled collector, every message
+// acknowledged behind it piles up in the list for the rest of the lease time.
+// The list must stay small however many messages pass through.
+func TestExpiriesListStaysSmallWhileMessagesAreAcknowledgedBehindAHeldLease(t *testing.T) {
+	run(t, nil, func(e *env) {
+		const total = 20_000
+		e.publish(0, total+1)
+		held := e.fetch(1) // never acknowledged within the test: it stays at the front
+		longest := 0
+		for range total / 100 { // all within one lease time
+			e.ack(e.fetch(100)...)
+			e.q.mu.Lock()
+			longest = max(longest, len(e.q.expiries))
+			e.q.mu.Unlock()
+		}
+		if limit := minStale + 100 + 1; longest > limit {
+			t.Fatalf("expiries list reached %d entries after acknowledging %d messages, want at most %d", longest, total, limit)
+		}
+		e.q.mu.Lock()
+		if e.q.stale != len(e.q.expiries)-e.q.nLeased {
+			t.Fatalf("stale = %d, but list has %d entries and %d are leased", e.q.stale, len(e.q.expiries), e.q.nLeased)
+		}
+		e.q.mu.Unlock()
+		if n := e.ack(held...); n != 1 {
+			t.Fatalf("the held lease was lost by compaction: Ack = %d, want 1", n)
+		}
+	})
+}
+
+// Compacting must not touch leases that are still held.
+func TestCompactingTheExpiriesListKeepsLiveLeases(t *testing.T) {
+	run(t, nil, func(e *env) {
+		e.publish(0, 3000)
+		held := e.fetch(100) // never acknowledged until the end
+		for range 25 {
+			e.ack(e.fetch(100)...)
+		}
+		time.Sleep(ttl + time.Second) // the held leases expire
+		if st := e.q.Stats(); st.Leased != 100 || st.Pending != 3000-2500 {
+			t.Fatalf("stats = %+v, want the 100 held leases and 500 pending", st)
+		}
+		got := e.fetch(100)
+		wantOffsets(t, got, offsets(held)...)
+		for _, d := range got {
+			if d.Attempt != 2 {
+				t.Fatalf("offset %d: attempt = %d, want 2", d.Offset, d.Attempt)
+			}
+		}
+	})
+}
+
 func TestAckWithWrongLogIDIsRefused(t *testing.T) {
 	run(t, nil, func(e *env) {
 		e.publish(0, 1)
@@ -484,6 +560,35 @@ type failingDeadLog struct{}
 
 func (failingDeadLog) Append(context.Context, [][]byte) (uint64, error) {
 	return 0, errors.New("disk failure")
+}
+
+// countingDeadLog stores nothing; it counts the writes it is asked for.
+type countingDeadLog struct{ appends, records int }
+
+func (c *countingDeadLog) Append(_ context.Context, recs [][]byte) (uint64, error) {
+	c.appends++
+	c.records += len(recs)
+	return 0, nil
+}
+
+// Each write to the dead-letter log costs an fsync, so many messages that give
+// up together must share writes instead of costing one each inside Fetch.
+func TestManyMessagesGivingUpTogetherShareDeadLetterWrites(t *testing.T) {
+	dead := &countingDeadLog{}
+	run(t, func(o *Options) { o.MaxAttempts = 1; o.DeadLetter = dead }, func(e *env) {
+		const n = 300
+		e.publish(0, n)
+		for got := 0; got < n; got += len(e.fetch(500)) {
+		}
+		time.Sleep(ttl) // every lease expires with no attempts left
+		e.fetch(1)
+		if st := e.q.Stats(); st.DeadLettered != n || st.Pending != 0 {
+			t.Fatalf("stats = %+v, want %d dead-lettered and none pending", st, n)
+		}
+		if dead.records != n || dead.appends > 2 {
+			t.Fatalf("%d records in %d writes, want %d records in at most 2 writes", dead.records, dead.appends, n)
+		}
+	})
 }
 
 func TestUnwritableDeadLetterLogQuarantinesMessage(t *testing.T) {

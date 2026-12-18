@@ -56,6 +56,10 @@ spec:
             # the headless Service lists.
             - name: STREAMER_SELF_ID
               valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            {{- with include "gpu-telemetry.goMemLimit" .Values.streamer.resources.limits.memory }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
           # Kubernetes takes a stopping pod out of the Service at once, but the
           # other streamers see that only when their DNS answer changes. Keep
           # sending until then (no shell is needed for the sleep action).

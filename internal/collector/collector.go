@@ -7,9 +7,12 @@ package collector
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"gputelemetry/internal/mq/client"
 	"gputelemetry/internal/store"
@@ -57,14 +60,22 @@ func New(saver ReadingSaver, opts Options) *Collector {
 // HandleBatch saves the readings in batch. It matches client.Handler.
 //
 // What happens to each message:
+//
 //   - A valid reading is saved. One that was saved before, because its message
 //     was delivered twice, is skipped by the database.
+//
 //   - A message that can never be saved (see readingFromMessage) is logged,
 //     counted and dropped. It is acknowledged with the rest of the batch.
 //     Leaving it unacknowledged would retry the good messages along with it,
 //     until the broker gave up on the whole batch.
 //
-// If the database fails, HandleBatch returns an error and saves nothing, so
+//   - A reading the database refuses because of its value (a data or constraint
+//     error, SQLSTATE class 22 or 23) is found by saving the batch one reading
+//     at a time. Only the refused readings are dropped, as above. Without this,
+//     one such reading would fail the whole batch on every delivery until the
+//     broker dead-lettered all of it.
+//
+// If the database fails otherwise, HandleBatch returns an error and saves nothing, so
 // the whole batch is delivered again after its lease expires. The database
 // must not be left half-written: SaveReadings is a single transaction.
 func (c *Collector) HandleBatch(ctx context.Context, batch []client.Delivery) error {
@@ -99,16 +110,60 @@ func (c *Collector) HandleBatch(ctx context.Context, batch []client.Delivery) er
 	}
 
 	start := time.Now()
+	valid := len(readings) // readings the database accepted or may still accept
 	inserted, err := c.saver.SaveReadings(ctx, gpus, readings)
+	if err != nil && refusedByValue(err) && len(readings) > 1 {
+		c.log.Warn("database refused a batch because of its data; saving one reading at a time",
+			"readings", len(readings), "error", err)
+		var refused int
+		inserted, refused, err = c.saveEach(ctx, gpus, readings)
+		rejected += refused
+		valid -= refused
+	}
 	c.metrics.saveTook(time.Since(start))
 	if err != nil {
 		c.metrics.saveFailed()
 		// The client logs this error, so it is not logged here as well. The
 		// attempt number shows how close the batch is to the broker's limit.
-		return fmt.Errorf("collector: save %d readings (delivery attempt %d): %w", len(readings), maxAttempt, err)
+		return fmt.Errorf("collector: save %d readings (delivery attempt %d): %w", valid, maxAttempt, err)
 	}
-	c.metrics.savedReadings(inserted, len(readings)-inserted)
+	c.metrics.savedReadings(inserted, valid-inserted)
 	c.log.Debug("saved batch", "messages", len(batch), "new_readings", inserted,
-		"repeats", len(readings)-inserted, "rejected", rejected)
+		"repeats", valid-inserted, "rejected", rejected)
 	return nil
+}
+
+// refusedByValue reports whether PostgreSQL refused the data itself: a data
+// exception (class 22, such as a value out of range) or an integrity
+// constraint violation (class 23). Saving the same data again can never work.
+func refusedByValue(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
+		return false
+	}
+	return pgErr.Code[:2] == "22" || pgErr.Code[:2] == "23"
+}
+
+// saveEach saves the readings one at a time, each in its own transaction, to
+// find the ones the database refuses by value. Those are logged, counted and
+// dropped; the others are saved. It stops at the first other error, which is
+// returned so that the batch is delivered again (readings saved so far are
+// then skipped by the database). gpus[i] belongs to readings[i].
+func (c *Collector) saveEach(ctx context.Context, gpus []store.GPU, readings []store.Reading) (inserted, refused int, err error) {
+	for i := range readings {
+		n, err := c.saver.SaveReadings(ctx, gpus[i:i+1], readings[i:i+1])
+		switch {
+		case err == nil:
+			inserted += n
+		case refusedByValue(err):
+			c.metrics.rejectedMessage(reasonRefused)
+			if refused++; refused <= maxRejectLogs {
+				c.log.Warn("database refused a reading; it is acknowledged and dropped",
+					"gpu_uuid", readings[i].GPUUUID, "metric_name", readings[i].MetricName, "error", err)
+			}
+		default:
+			return inserted, refused, err
+		}
+	}
+	return inserted, refused, nil
 }
