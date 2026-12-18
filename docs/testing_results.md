@@ -1,6 +1,6 @@
 # Testing results
 
-The results of the final checks, run on 2026-12-18 from the committed code. What each test is and how to run it is in [TESTING.md](TESTING.md). Everything below was measured in this run unless it says otherwise.
+The results of the final checks, run on 2026-12-18 from the committed code. What each test is and how to run it is in [TESTING.md](../TESTING.md). Everything below was measured in this run unless it says otherwise.
 
 **Machine:** MacBook (Apple silicon, on battery), Go 1.27.5, Colima with Docker 29.5.2 (4 CPUs, 6 GiB), kind v0.33.0 (one control-plane node and two workers), Helm v4.3.3, golangci-lint 2.16.0.
 
@@ -35,7 +35,7 @@ The results of the final checks, run on 2026-12-18 from the committed code. What
 | `cmd/broker` | 76.8% | `cmd/gateway` | 68.5% |
 | `cmd/retention` | 59.1% | `cmd/migrate` | 46.9% |
 
-**Total: 83.7%.** With a PostgreSQL server, `internal/store` rises and the total was **86.9%** in the earlier run documented in [TESTING.md](TESTING.md#coverage) (238 tests); that run was not repeated today. The lower `cmd/*` numbers are the real `main` functions and what only a deployed process does. Generated code under `proto/` is left out.
+**Total: 83.7%.** With a PostgreSQL server, `internal/store` rises and the total was **86.9%** in the earlier run documented in [TESTING.md](../TESTING.md#coverage) (238 tests); that run was not repeated today. The lower `cmd/*` numbers are the real `main` functions and what only a deployed process does. Generated code under `proto/` is left out.
 
 The six lint fixes that changed production code (`stop()` before `os.Exit` in each `main`, `%w` for the last broker error, renamed backoff defaults, builtins no longer shadowed, explicit ignored `Close` and `pause` results) left every test passing.
 
@@ -95,14 +95,14 @@ Readings per minute around the changes: 05:44 **14,820** (1 streamer, 1 collecto
 
 ## 7. Not tested
 
-- A node failure, a PostgreSQL restart under load, a cloud cluster, and the peak rate of 25,000 messages/s over gRPC (only the disk log is benchmarked: about 234,000 messages/s, [TESTING.md](TESTING.md#benchmark)).
+- A node failure, a PostgreSQL restart under load, a cloud cluster, and the peak rate of 25,000 messages/s over gRPC (only the disk log is benchmarked: about 234,000 messages/s, [TESTING.md](../TESTING.md#benchmark)).
 - A hard `kill -9` of a broker process with a count of every message after it. Today's test deletes pods, which sends SIGTERM first.
 - Load on the API, and more GPUs than the 247 in the sample recording.
 - The scaling check ran for about a minute per size, not for hours.
 
 ## 9. Handoff and drain, measured
 
-Section 6 found a minute short by 1,590 readings while streamers went from 1 to 10, which looked like skipped GPUs. The streamer was changed to close that apparent gap ([docs/streamer.md](docs/streamer.md#no-gaps-during-planned-scaling)): a new streamer counts itself in before DNS lists it, a leaving streamer keeps its last list, GPUs given away are still sent for 3 passes, and a removed streamer drains for 40 s (preStop sleep) before SIGTERM. Then the same scaling was run again on kind, after `make deploy` (`make test`, `make lint` and the chart tests passed first).
+Section 6 found a minute short by 1,590 readings while streamers went from 1 to 10, which looked like skipped GPUs. The streamer was changed to close that apparent gap ([docs/streamer.md](streamer.md#no-gaps-during-planned-scaling)): a new streamer counts itself in before DNS lists it, a leaving streamer keeps its last list, GPUs given away are still sent for 3 passes, and a removed streamer drains for 40 s (preStop sleep) before SIGTERM. Then the same scaling was run again on kind, after `make deploy` (`make test`, `make lint` and the chart tests passed first).
 
 **First run (06:15 to 06:23 UTC).** No minute fell below 14,820, but during 6 → 1 the five leaving streamers owned 870 GPUs between them, instead of about 206: as the others dropped out of DNS, each leaving streamer counted itself in with fewer peers and took their GPUs. Minutes reached 33,510 and 40,880. The streamer was fixed so that a streamer DNS has listed before keeps its last list once it drops out, with a test that fails without the fix, and redeployed.
 
@@ -128,7 +128,7 @@ Section 6 found a minute short by 1,590 readings while streamers went from 1 to 
 - **No minute below 14,820**, so no GPU went unsent during any change. Dropped readings and pass overruns were 0 on every streamer, and the laptop did not sleep (macOS power log).
 - **Extra readings** are the copies sent by two streamers: 1.4 to 2.7 times the usual count for about a minute after each change. They are largest when going from 1 to 10, because each new streamer first sees only part of the list and claims a large share. In production, copies of a reading carry the GPU's own time and the database keeps one; in this simulation each streamer stamps its own time, so both are stored.
 - **Removed streamers** stayed `Terminating` for the 40 s drain, as designed.
-- **Not run:** a crash of a streamer (no drain; a gap of about one pass plus the DNS cache is still expected), and a rolling update under load.
+- **Not run:** a rolling update under load, and a node failure. A crash of a streamer was run afterwards (below).
 
 ### Are readings dropped, and does the overlap matter?
 
@@ -145,6 +145,10 @@ Dropped readings (`streamer_readings_dropped_total`) and pass overruns were **0*
 
 - **The old code does lose readings, on scale-down.** Run through the same 3 → 6 → 1 → 10 → 3 sequence (images built from the last commit in a separate worktree, deployed with its own chart, then the current code redeployed), it left 1,380 readings missing: 85 GPUs went 19.6 s between readings when 6 streamers became 1 (08:14:02 to 08:14:22), and 53 GPUs went 18.7 s when 10 became 3 (08:17:03 to 08:17:22). Each of those GPUs missed exactly one pass (10 metrics each, so 850 + 530 readings), 117 different GPUs in all. The per-minute counts show the same: 13,970 in 08:14 and 14,290 in 08:17, against 14,820. Going up lost nothing. The cause is a removed streamer stopping at once, so its GPUs wait for the others to see the new list. Dropped readings and overruns were not read for this run, because the streamers had been removed.
 - **The changes close it, in these runs.** Every run with the new code (overlap 0, 1, 2 and 3) had no GPU over 15 s. Overlap 0 also had none, so the part that matters here is the drain (a removed streamer keeps sending for 40 s) and the leaving streamer keeping its list; the overlap pass itself is not shown to be needed. It is kept at 1 as a precaution for a streamer that gives up a GPU a moment before the new owner sends it.
-- **Limits of this evidence.** One run per setting. The earlier old-code run (1 → 10 → 3 only) had no gap at all, so the loss depends on when each streamer happens to refresh its list (DNS is cached for 30 s) and will not happen every time. A crash, which no drain can cover, was not run.
+- **Limits of this evidence.** One run per setting. The earlier old-code run (1 → 10 → 3 only) had no gap at all, so the loss depends on when each streamer happens to refresh its list (DNS is cached for 30 s) and will not happen every time. A crash is covered in the next section, also with one run per kill.
 - **The cost is duplicates**, 1.3 to 1.5 sends per GPU per pass during the sequence, against 0.98 for the old code. Most of them come from a new streamer counting itself in and from draining streamers, not from the overlap itself: overlap 0 already has 2,531. Each extra pass of overlap adds about 700 to 1,200 more.
 - **Default set to 1 pass.** One pass is the cheapest setting that still covers a streamer that gives up a GPU a moment before the new owner sends it.
+
+### A streamer that crashes
+
+The drain does not help a streamer that dies at once, so one was force-deleted (`kubectl delete pod --grace-period=0 --force`, so no drain) with 3 streamers running: four times, at 08:42:07, 08:44:14, 08:44:57 and 08:45:44 UTC, at different points of the 10 s pass, the Deployment starting a replacement each time. Checked per GPU, as above: **no gap over 15 s**, no missing readings, and no minute below 14,820 (08:42 had 15,940, 08:44 16,140 and 08:45 15,660, copies sent by two streamers while the replacement joined). So a crash left no gap here, contrary to the one pass that was expected. Limits: four kills of one streamer out of three, a replacement that started within seconds, and a forced delete removes the pod from the Service at once, which a node failure would not (not tested).

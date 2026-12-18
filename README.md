@@ -300,7 +300,7 @@ The whole project was built with Claude Code (Claude Opus 5.5 and Sonnet 5.5), w
 |---|---|
 | [docs/design.md](docs/design.md) | Problem, goals, architecture, behaviour under failure |
 | [docs/deployment.md](docs/deployment.md) | What the chart installs, start-up order, database users, security, what was measured |
-| [testing_results.md](testing_results.md) | The results of the final run: tests, coverage, lint, install on kind, the API, a collector and broker kill, and scaling |
+| [docs/testing_results.md](docs/testing_results.md) | The results of the final run: tests, coverage, lint, install on kind, the API, a collector and broker kill, and scaling |
 | [TESTING.md](TESTING.md) | The automated tests (what they check, how to run them, coverage, benchmark) and a step-by-step manual test on a kind cluster |
 | [docs/api.md](docs/api.md) | REST routes, paging, errors |
 | [docs/database.md](docs/database.md) | Tables, indexes, access rights |
