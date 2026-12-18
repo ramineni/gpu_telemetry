@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/renameio/v2"
@@ -22,6 +24,13 @@ func testOptions(dir string) Options {
 		CheckpointInterval: time.Hour, // tests save explicitly or through Close
 		Logger:             slog.New(slog.DiscardHandler),
 	}
+}
+
+// endOf returns the offset that the next record will get.
+func endOf(l *Log) uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.segments[len(l.segments)-1].end()
 }
 
 func mustOpen(t *testing.T, o Options) *Log {
@@ -121,8 +130,8 @@ func TestAppendReadAndReopen(t *testing.T) {
 	if _, err := l.Read(4); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Read past the end: %v, want ErrNotFound", err)
 	}
-	if l.End() != 4 {
-		t.Errorf("End = %d, want 4", l.End())
+	if endOf(l) != 4 {
+		t.Errorf("End = %d, want 4", endOf(l))
 	}
 }
 
@@ -322,6 +331,61 @@ func TestAppendRefusesABatchLargerThanAGroupCommit(t *testing.T) {
 	}
 }
 
+// The log keeps working when it cannot save acknowledgements, but a crash would
+// then redeliver them all, so the failures must be counted for someone to see.
+func TestFailedCheckpointsAreCounted(t *testing.T) {
+	o := testOptions(t.TempDir())
+	l := mustOpen(t, o)
+	defer func() { _ = l.Close() }()
+	mustAppend(t, l, "a")
+	// A non-empty directory where the checkpoint file belongs makes the rename fail.
+	blocker := filepath.Join(o.Dir, checkpointName)
+	if err := errors.Join(os.RemoveAll(blocker), os.MkdirAll(filepath.Join(blocker, "x"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	l.Ack([]uint64{0})
+	if err := l.checkpoint(); err == nil {
+		t.Fatal("checkpoint = nil, want an error")
+	}
+	if got := l.Stats().CheckpointFailures; got != 1 {
+		t.Fatalf("CheckpointFailures = %d, want 1", got)
+	}
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.checkpoint(); err != nil {
+		t.Fatalf("checkpoint after the disk recovered = %v", err)
+	}
+	if got := l.Stats().CheckpointFailures; got != 1 {
+		t.Fatalf("CheckpointFailures = %d, want it unchanged at 1", got)
+	}
+}
+
+func TestRecoveryReportsHowManyBytesItCut(t *testing.T) {
+	o := testOptions(t.TempDir())
+	l := mustOpen(t, o)
+	mustAppend(t, l, "first", "second")
+	mustClose(t, l)
+	l = mustOpen(t, o)
+	if got := l.Stats().RecoveredDroppedBytes; got != 0 {
+		t.Fatalf("RecoveredDroppedBytes after a clean stop = %d, want 0", got)
+	}
+	mustClose(t, l)
+	path := segmentPath(o.Dir, 0)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, 100)); err != nil { // the start of a write that never finished
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	l = mustOpen(t, o)
+	if got := l.Stats().RecoveredDroppedBytes; got != 100 {
+		t.Fatalf("RecoveredDroppedBytes = %d, want 100", got)
+	}
+}
+
 func TestOpenRemovesLeftoverTempFiles(t *testing.T) {
 	o := testOptions(t.TempDir())
 	mustClose(t, mustOpen(t, o))
@@ -382,8 +446,8 @@ func TestFullLogDrainsAndRecovers(t *testing.T) {
 		t.Errorf("after acknowledging everything: %+v, want only the active segment", st)
 	}
 	mustClose(t, l)
-	if l = mustOpen(t, o); l.End() != 5 {
-		t.Errorf("End after reopening a drained log = %d, want 5", l.End())
+	if l = mustOpen(t, o); endOf(l) != 5 {
+		t.Errorf("End after reopening a drained log = %d, want 5", endOf(l))
 	}
 }
 
@@ -429,6 +493,37 @@ func TestEmptyDiskGetsNewID(t *testing.T) {
 	}
 }
 
+// Read does its disk read outside the log's lock, so the segment can be
+// acknowledged and deleted, or the log closed, while a read is under way. Such
+// a read must give the answer it would have given a moment later, not the
+// file error of a closed file. The hook runs the event between Read finding
+// the record and reading it, which makes the order certain.
+func TestReadWhileItsSegmentIsDeletedOrTheLogClosed(t *testing.T) {
+	tests := map[string]struct {
+		during func(l *Log)
+		want   error
+	}{
+		"acknowledged and deleted": {during: func(l *Log) { l.Ack([]uint64{0}) }, want: ErrNotFound},
+		"closed":                   {during: func(l *Log) { _ = l.Close() }, want: ErrClosed},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			o := smallSegments(t.TempDir()) // one record to a segment
+			ff := faulty(&o)
+			l := mustOpen(t, o)
+			mustAppend(t, l, "aaaa")
+			mustAppend(t, l, "bbbb") // record 0 is no longer in the active segment
+			hook := func() { tc.during(l) }
+			ff.readHook.Store(&hook)
+
+			_, err := l.Read(0)
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Read = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestClosed(t *testing.T) {
 	l := mustOpen(t, testOptions(t.TempDir()))
 	mustAppend(t, l, "a")
@@ -450,7 +545,8 @@ type faultyFile struct {
 	file
 	write, sync, truncate *atomic.Bool
 	syncs                 *atomic.Int64
-	syncGate              chan struct{} // if set, every Sync waits for a token
+	syncGate              chan struct{}           // if set, every Sync waits for a token
+	readHook              *atomic.Pointer[func()] // if set, runs before every read
 }
 
 var errDisk = errors.New("disk error")
@@ -461,6 +557,13 @@ func (f *faultyFile) WriteAt(b []byte, off int64) (int, error) {
 		return n, errDisk
 	}
 	return f.file.WriteAt(b, off)
+}
+
+func (f *faultyFile) ReadAt(b []byte, off int64) (int, error) {
+	if h := f.readHook.Load(); h != nil {
+		(*h)()
+	}
+	return f.file.ReadAt(b, off)
 }
 
 func (f *faultyFile) Sync() error {
@@ -482,7 +585,7 @@ func (f *faultyFile) Truncate(n int64) error {
 }
 
 func faulty(o *Options) *faultyFile {
-	ff := &faultyFile{write: new(atomic.Bool), sync: new(atomic.Bool), truncate: new(atomic.Bool), syncs: new(atomic.Int64)}
+	ff := &faultyFile{write: new(atomic.Bool), sync: new(atomic.Bool), truncate: new(atomic.Bool), syncs: new(atomic.Int64), readHook: new(atomic.Pointer[func()])}
 	o.wrap = func(f *os.File) file {
 		c := *ff
 		c.file = f
@@ -538,55 +641,63 @@ func TestUnsafeDiskErrorsStopTheLog(t *testing.T) {
 }
 
 func TestConcurrentAppendsShareFlushes(t *testing.T) {
-	const callers = 50
-	o := testOptions(t.TempDir())
-	ff := faulty(&o)
-	ff.syncGate = make(chan struct{}, callers+1)
-	l := mustOpen(t, o)
+	synctest.Test(t, func(t *testing.T) {
+		const callers = 50
+		o := testOptions(t.TempDir())
+		ff := faulty(&o)
+		ff.syncGate = make(chan struct{}, callers+1)
+		l := mustOpen(t, o)
+		defer mustClose(t, l)
 
-	var wg sync.WaitGroup
-	for i := range callers {
-		wg.Go(func() {
-			if _, err := l.Append(context.Background(), [][]byte{fmt.Append(nil, i)}); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	time.Sleep(100 * time.Millisecond) // the rest queue up behind the first flush
-	for range callers + 1 {
-		ff.syncGate <- struct{}{}
-	}
-	wg.Wait()
-	if n := ff.syncs.Load(); n > callers/2 {
-		t.Errorf("%d appends used %d flushes; they should share", callers, n)
-	}
-	if n := l.Stats().Pending; n != callers {
-		t.Errorf("pending = %d, want %d", n, callers)
-	}
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() {
+				if _, err := l.Append(context.Background(), [][]byte{fmt.Append(nil, i)}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		synctest.Wait() // the first flush is waiting for the gate, and the rest are queued behind it
+		for range callers + 1 {
+			ff.syncGate <- struct{}{}
+		}
+		wg.Wait()
+		if n := ff.syncs.Load(); n > callers/2 {
+			t.Errorf("%d appends used %d flushes; they should share", callers, n)
+		}
+		if n := l.Stats().Pending; n != callers {
+			t.Errorf("pending = %d, want %d", n, callers)
+		}
+	})
 }
 
 func TestAppendHonoursContextWhileWaiting(t *testing.T) {
-	o := testOptions(t.TempDir())
-	ff := faulty(&o)
-	ff.syncGate = make(chan struct{})
-	l := mustOpen(t, o)
-	first := make(chan error, 1)
-	go func() {
-		_, err := l.Append(context.Background(), [][]byte{nil})
-		first <- err
-	}()
-	for ff.syncs.Load() == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := l.Append(ctx, [][]byte{nil}); !errors.Is(err, context.Canceled) {
-		t.Errorf("Append = %v, want context.Canceled", err)
-	}
-	close(ff.syncGate)
-	if err := <-first; err != nil {
-		t.Error(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// Made inside the bubble: a channel from outside is not seen as blocking.
+		o := testOptions(t.TempDir())
+		ff := faulty(&o)
+		ff.syncGate = make(chan struct{})
+		l := mustOpen(t, o)
+		defer mustClose(t, l)
+		first := make(chan error, 1)
+		go func() {
+			_, err := l.Append(context.Background(), [][]byte{nil})
+			first <- err
+		}()
+		synctest.Wait() // the first append is inside its flush, waiting for the gate
+		if ff.syncs.Load() == 0 {
+			t.Fatal("the first append never reached its flush")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := l.Append(ctx, [][]byte{nil}); !errors.Is(err, context.Canceled) {
+			t.Errorf("Append = %v, want context.Canceled", err)
+		}
+		close(ff.syncGate)
+		if err := <-first; err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // Run with -race: appends, reads, acknowledgements, deletions and checkpoints.
@@ -618,7 +729,7 @@ func TestConcurrentUse(t *testing.T) {
 						return
 					}
 				default:
-					time.Sleep(time.Millisecond)
+					runtime.Gosched() // give the writers the processor
 				}
 				continue
 			}

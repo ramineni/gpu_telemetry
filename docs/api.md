@@ -43,7 +43,7 @@ The machine-readable description is [api/openapi.yaml](../api/openapi.yaml). It 
 | Parameter | Meaning |
 |---|---|
 | `start_time` | Earliest reading, **inclusive**, RFC 3339 (`2025-07-18T20:42:00Z`, or with an offset such as `+02:00`). Without it, from the beginning |
-| `end_time` | Latest reading, **inclusive**, RFC 3339. Without it, up to now |
+| `end_time` | Latest reading, **inclusive**, RFC 3339. Without it there is no upper limit, so readings stamped ahead of the clock (the collector accepts up to an hour) are included |
 | `limit` | Most readings in the page. Default 1000, from 1 to 10000 |
 | `cursor` | The `next_cursor` of the previous page. Send the same `end_time` again |
 
@@ -82,6 +82,7 @@ Errors are `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc
 | `400` | A time that is not RFC 3339 or has no offset, `start_time` after `end_time`, `limit` outside 1 to 10000 or not a number, a cursor that was not issued by the API (or is of the other list), or a `uuid` or cursor holding a NUL byte, invalid UTF-8 or more than 256 bytes | No: fix the request |
 | `404` | `GET /api/v1/gpus/{uuid}/telemetry` for a `uuid` that is not in the database | No |
 | `503` | The database cannot be reached, or did not answer within the query timeout (default 5 s) | Yes, shortly. The cause is in the gateway's log and is not sent to the client |
+| `503` with `Retry-After: 1` | The gateway is already working on `-max-requests` requests (default 32) | Yes, after a second. Not a database failure: it is counted in `gateway_requests_shed_total`, not in the 503s of `gateway_requests_total` |
 | `500` | A bug. The request is logged | |
 
 A client that went away needs no answer, so a cancelled request is not logged as a failure.
@@ -110,6 +111,7 @@ Each is a flag, and can also be an environment variable: `GATEWAY_` plus the fla
 | `-admin-addr` | `:9100` | `/healthz`, `/readyz`, `/metrics` |
 | `-database-conns` | 10 | Most connections one gateway opens. Two gateways use 20 of the 60 planned for the whole pipeline |
 | `-query-timeout` | 5 s | Time one request may spend on the database |
+| `-max-requests` | 32 | Requests worked on at once. Each can hold a few megabytes of rows and JSON, and a slow client holds them for up to 30 s, so without a limit a burst could use the pod's memory. More are refused at once with `503`, not queued |
 | `-shutdown-grace` | 10 s | Time for requests in progress on shutdown |
 | `-log-level`, `-log-format` | `info`, `json` | |
 
@@ -127,6 +129,7 @@ Authentication, TLS and rate limits (Future Goals in `design.md`), aggregations,
 
 | Metric | Meaning |
 |---|---|
+| `gateway_requests_shed_total` | Requests refused because the gateway was at its `-max-requests` limit. An increase means too many or too slow clients for the pods running |
 | `gateway_requests_total{route,code}` | Requests by route pattern (`GET /api/v1/gpus/{uuid}/telemetry`) and status. A path that matches no route is `unmatched`, so made-up URLs cannot create endless labels |
 | `gateway_request_duration_seconds{route}` | Time to answer |
 

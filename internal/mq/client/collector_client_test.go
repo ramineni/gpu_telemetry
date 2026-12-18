@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -22,7 +23,7 @@ func fastCollectorClient(t *testing.T, r Resolver, mod ...func(*CollectorClientO
 	t.Helper()
 	o := CollectorClientOptions{
 		BatchSize: 7, FetchWait: 50 * time.Millisecond, ErrorBackoffMin: 5 * time.Millisecond, ErrorBackoffMax: 20 * time.Millisecond,
-		AckTimeout: time.Second, ShutdownGrace: 2 * time.Second, RefreshInterval: 30 * time.Millisecond, Logger: quiet,
+		AckTimeout: time.Second, ShutdownGrace: 2 * time.Second, RefreshInterval: 30 * time.Millisecond, GateRecheck: 5 * time.Millisecond, Logger: quiet,
 	}
 	for _, m := range mod {
 		m(&o)
@@ -215,17 +216,14 @@ func TestCollectorClientFollowsTheBrokerSet(t *testing.T) {
 	require.Eventually(t, func() bool { return b.fetches.Load() > 0 }, 2*time.Second, tick, "the new broker to be fetched from")
 
 	r.set(errTest) // a failed lookup keeps both
-	time.Sleep(150 * time.Millisecond)
+	r.askedAgain(t, 3)
 	before := b.fetches.Load()
-	time.Sleep(150 * time.Millisecond)
-	if b.fetches.Load() == before {
-		t.Error("a failed lookup stopped a loop")
-	}
+	require.Eventually(t, func() bool { return b.fetches.Load() > before }, 2*time.Second, tick, "a failed lookup stopped a loop")
 
-	r.set(nil, addrB) // the first broker leaves
-	time.Sleep(200 * time.Millisecond)
+	r.set(nil, addrB)  // the first broker leaves
+	r.askedAgain(t, 3) // it has been acted on, and a fetch in progress has ended
 	frozen := a.fetches.Load()
-	time.Sleep(200 * time.Millisecond)
+	r.askedAgain(t, 3)
 	if a.fetches.Load() != frozen {
 		t.Error("still fetching from a broker that left")
 	}
@@ -333,12 +331,8 @@ func TestCollectorClientShutdownWaitsForTheHandlerOfABrokerThatLeft(t *testing.T
 		return nil
 	})
 	<-started
-	r.set(nil, addrB) // broker a leaves while its handler is working
-	require.Eventually(t, func() bool {
-		before := a.fetches.Load()
-		time.Sleep(3 * 30 * time.Millisecond) // a few refreshes
-		return a.fetches.Load() == before
-	}, 3*time.Second, tick, "the loop of the broker that left to stop fetching")
+	r.set(nil, addrB)  // broker a leaves while its handler is working
+	r.askedAgain(t, 3) // the removal has been acted on
 
 	rn.cancel()
 	select {
@@ -357,6 +351,42 @@ func TestCollectorClientShutdownWaitsForTheHandlerOfABrokerThatLeft(t *testing.T
 	if ack := a.lastAck(); ack == nil || ack.LogId != "L" {
 		t.Errorf("the finished batch was not acknowledged: %v", ack)
 	}
+}
+
+// A gate that is closed costs nothing to ask again, so the first fetch after it
+// opens must not wait out the long pause that follows repeated fetch failures.
+func TestCollectorClientFetchesPromptlyWhenTheGateOpensEvenWithLongErrorBackoff(t *testing.T) {
+	s := &stub{}
+	var asked atomic.Int64
+	c := fastCollectorClient(t, Static(startStub(t, s)), func(o *CollectorClientOptions) {
+		o.ErrorBackoffMin, o.ErrorBackoffMax = time.Hour, time.Hour
+		o.CanFetch = func(context.Context) error {
+			if asked.Add(1) <= 20 {
+				return errTest
+			}
+			return nil
+		}
+	})
+	run(t, c, func(context.Context, []Delivery) error { return nil })
+	require.Eventually(t, func() bool { return s.fetches.Load() > 0 }, 3*time.Second, tick, "a fetch soon after the gate opened")
+}
+
+// A loop that ended by itself because it could not connect must be started
+// again on a later lookup, not left registered and idle for good.
+func TestCollectorClientRestartsALoopThatCouldNotConnect(t *testing.T) {
+	s := &stub{}
+	addr := startStub(t, s)
+	c := fastCollectorClient(t, Static(addr))
+	var dials atomic.Int64
+	c.dial = func(addr string, extra []grpc.DialOption) (*grpc.ClientConn, error) {
+		if dials.Add(1) == 1 {
+			return nil, errTest
+		}
+		return dial(addr, extra)
+	}
+	run(t, c, func(context.Context, []Delivery) error { return nil })
+	require.Eventually(t, func() bool { return s.fetches.Load() > 0 }, 3*time.Second, tick, "fetching after the second dial")
+	require.EqualValues(t, 2, dials.Load())
 }
 
 func TestCollectorClientShutdownCancelsHandlersAfterTheGracePeriod(t *testing.T) {
@@ -394,10 +424,13 @@ func TestCollectorClientDoesNotSpinOnInstantEmptyAnswers(t *testing.T) {
 	s := &stub{fetch: func(context.Context, *mqv1.FetchRequest) (*mqv1.FetchResponse, error) {
 		return &mqv1.FetchResponse{LogId: "L"}, nil
 	}}
+	begin := time.Now()
 	run(t, fastCollectorClient(t, Static(startStub(t, s))), func(context.Context, []Delivery) error { return nil })
-	time.Sleep(600 * time.Millisecond)
-	if n := s.fetches.Load(); n > 12 {
-		t.Errorf("%d fetches in 600 ms: the loop is spinning", n)
+	// Each empty answer is followed by a pause of emptyPause, so five fetches
+	// take at least four pauses. A loop that spins would be done at once.
+	require.Eventually(t, func() bool { return s.fetches.Load() >= 5 }, 5*time.Second, tick, "five fetches")
+	if took := time.Since(begin); took < 4*emptyPause*9/10 {
+		t.Errorf("five fetches took %v: the loop is spinning", took)
 	}
 }
 

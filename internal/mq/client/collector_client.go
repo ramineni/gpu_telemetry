@@ -40,6 +40,7 @@ type CollectorClientOptions struct {
 	LeaseMargin     float64       // fraction of the lease kept in reserve; default 0.1
 	HandlerTimeout  time.Duration // handler limit if the broker does not report its lease; default 25 s
 	RefreshInterval time.Duration // how often to ask the Resolver; default 5 s
+	GateRecheck     time.Duration // how often CanFetch is asked again while it fails; default 1 s
 
 	// CanFetch, if set, runs before every fetch. While it returns an error
 	// nothing is fetched. Use it to hold off while a downstream system such as
@@ -63,11 +64,12 @@ func (o *CollectorClientOptions) setDefaults() error {
 	o.LeaseMargin = cmp.Or(o.LeaseMargin, 0.1)
 	o.HandlerTimeout = cmp.Or(o.HandlerTimeout, 25*time.Second)
 	o.RefreshInterval = cmp.Or(o.RefreshInterval, defaultRefresh)
+	o.GateRecheck = cmp.Or(o.GateRecheck, time.Second)
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
 	if o.BatchSize < 0 || o.FetchWait < 0 || o.ErrorBackoffMin < 0 || o.ErrorBackoffMax < 0 || o.AckTimeout < 0 ||
-		o.ShutdownGrace < 0 || o.HandlerTimeout < 0 || o.RefreshInterval < 0 || o.LeaseMargin < 0 || o.LeaseMargin >= 1 {
+		o.ShutdownGrace < 0 || o.HandlerTimeout < 0 || o.RefreshInterval < 0 || o.GateRecheck < 0 || o.LeaseMargin < 0 || o.LeaseMargin >= 1 {
 		return errors.New("client: invalid collector options")
 	}
 	if o.ErrorBackoffMax < o.ErrorBackoffMin {
@@ -85,6 +87,7 @@ type CollectorClient struct {
 	opts CollectorClientOptions
 	r    Resolver
 	log  *slog.Logger
+	dial func(addr string, extra []grpc.DialOption) (*grpc.ClientConn, error) // replaced in tests
 }
 
 // NewCollectorClient returns a CollectorClient that finds brokers through r.
@@ -92,7 +95,7 @@ func NewCollectorClient(r Resolver, opts CollectorClientOptions) (*CollectorClie
 	if err := opts.setDefaults(); err != nil {
 		return nil, err
 	}
-	return &CollectorClient{opts: opts, r: r, log: opts.Logger}, nil
+	return &CollectorClient{opts: opts, r: r, log: opts.Logger, dial: dial}, nil
 }
 
 // brokerLoop is the fetch loop for one broker.
@@ -151,8 +154,15 @@ func (l *brokerLoop) finished() bool {
 // returns the loops it stopped, so that the caller can wait for them at shutdown.
 func (c *CollectorClient) reconcile(ctx, handlerCtx context.Context, loops map[string]*brokerLoop, addrs []string, h Handler) (removed []*brokerLoop) {
 	for _, a := range addrs {
-		if loops[a] != nil {
-			continue
+		if old := loops[a]; old != nil {
+			if !old.finished() {
+				continue
+			}
+			// A loop that ended by itself (it could not connect) is started
+			// again on the next lookup. Only a removed loop is taken out of the
+			// map on purpose.
+			old.cancel()
+			c.log.Info("restarting the loop of a broker whose loop had stopped", "broker", a)
 		}
 		loopCtx, cancel := context.WithCancel(ctx)
 		l := &brokerLoop{cancel: cancel, done: make(chan struct{})}
@@ -197,7 +207,7 @@ func (c *CollectorClient) shutdown(loops []*brokerLoop, cancelHandlers context.C
 
 // runBroker fetches from one broker until ctx ends.
 func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string, h Handler) {
-	conn, err := dial(addr, c.opts.DialOptions)
+	conn, err := c.dial(addr, c.opts.DialOptions)
 	if err != nil {
 		c.log.Error("could not connect to broker", "broker", addr, "error", err)
 		return
@@ -208,6 +218,7 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 	client := mqv1.NewQueueServiceClient(conn)
 	log := c.log.With("broker", addr)
 	failures := &streak{log: log, what: "fetching"}
+	paused := &streak{log: log, what: "not fetching: downstream is not ready;"}
 	bo := newBackoff(c.opts.ErrorBackoffMin, c.opts.ErrorBackoffMax)
 	var logID string
 
@@ -215,13 +226,17 @@ func (c *CollectorClient) runBroker(ctx, handlerCtx context.Context, addr string
 		if gate := c.opts.CanFetch; gate != nil {
 			if err := gate(ctx); err != nil {
 				if ctx.Err() == nil {
-					log.Warn("not fetching: downstream is not ready", "error", err)
-					_ = pause(ctx, nil, bo) // fails only when ctx ends; the loop condition then stops
+					// Asking again is cheap and uses no delivery attempt, so check at a
+					// steady short interval, not with the growing wait after a failure:
+					// that wait would delay the first fetch after the downstream recovers.
+					paused.fail(err)                        // warns once when it starts, then logs at debug level
+					_ = sleep(ctx, nil, c.opts.GateRecheck) // fails only when ctx ends; the loop condition then stops
 				}
 				continue
 			}
 		}
 
+		paused.ok()
 		started := time.Now()
 		resp, err := c.fetch(ctx, client)
 		if err != nil {

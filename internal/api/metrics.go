@@ -14,6 +14,7 @@ import (
 type Metrics struct {
 	requests *prometheus.CounterVec
 	duration *prometheus.HistogramVec
+	shed     prometheus.Counter
 }
 
 // NewMetrics registers the gateway metrics with reg. Requests are labelled by
@@ -28,9 +29,18 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "gateway_request_duration_seconds", Help: "Time to answer an API request, by route.",
 			Buckets: prometheus.ExponentialBuckets(0.001, 4, 8),
 		}, []string{"route"}),
+		shed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gateway_requests_shed_total", Help: "Requests refused at once with 503 because the gateway was already working on its limit of requests. Any increase means clients are too many or too slow for the gateway.",
+		}),
 	}
-	reg.MustRegister(m.requests, m.duration)
+	reg.MustRegister(m.requests, m.duration, m.shed)
 	return m
+}
+
+func (m *Metrics) shedRequest() {
+	if m != nil {
+		m.shed.Inc()
+	}
 }
 
 // unmatchedRoute labels requests that no route took, such as a wrong path.

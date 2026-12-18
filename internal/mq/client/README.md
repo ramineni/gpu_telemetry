@@ -287,6 +287,8 @@ Tests use stub brokers that return scripted gRPC codes, plus real in-process bro
 - `CanFetch` failing means no fetch is made
 - A dead broker does not block consumption from the others
 - Brokers added and removed at runtime start and stop loops
+- A loop that could not connect to a broker is started again on the next lookup
+- While `CanFetch` fails it is asked again every `GateRecheck` (1 s), not after the growing wait that follows a failed fetch, so fetching resumes within a second of the downstream recovering
 - A removed broker's handler is still waited for at shutdown, so the caller can close its database safely after `Run` returns
 - `FAILED_PRECONDITION` on acknowledge drops it, and `UNAVAILABLE` is retried
 - Shutdown lets the handler finish, acknowledges, and returns nil

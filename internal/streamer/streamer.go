@@ -359,14 +359,23 @@ func (s *Streamer) setHandoff(sending []int) {
 // reading is sent, so a retry on another broker carries the same ID, and it
 // is unique, because a GPU has one reading per metric per pass.
 func encode(g *RecordedGPU, m MetricValue, at *timestamppb.Timestamp) (client.Message, error) {
-	r := &telemetryv1.Reading{
+	payload, err := proto.Marshal(readingOf(g, m, at))
+	if err != nil {
+		return client.Message{}, err
+	}
+	return client.Message{ID: messageID(g.UUID, m.Name, at.AsTime().UnixMicro()), Payload: payload}, nil
+}
+
+// readingOf is the wire form of one metric of one GPU at one time.
+func readingOf(g *RecordedGPU, m MetricValue, at *timestamppb.Timestamp) *telemetryv1.Reading {
+	return &telemetryv1.Reading{
 		GpuUuid: g.UUID, MetricName: m.Name, Value: m.Value, Timestamp: at,
 		GpuIndex: g.Index, Device: g.Device, ModelName: g.ModelName, Hostname: g.Hostname, DriverVersion: g.DriverVersion,
 		Namespace: m.Namespace, Pod: m.Pod, Container: m.Container,
 	}
-	payload, err := proto.Marshal(r)
-	if err != nil {
-		return client.Message{}, err
-	}
-	return client.Message{ID: fmt.Sprintf("%s/%s/%d", g.UUID, m.Name, at.AsTime().UnixMicro()), Payload: payload}, nil
+}
+
+// messageID names a reading by its GPU, metric and time in microseconds.
+func messageID(gpuUUID, metric string, micros int64) string {
+	return fmt.Sprintf("%s/%s/%d", gpuUUID, metric, micros)
 }

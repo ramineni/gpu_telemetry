@@ -32,7 +32,7 @@ prometheus.io/path: /metrics
 
 {{/* The Secret that holds the database passwords and URLs. */}}
 {{- define "gpu-telemetry.secretName" -}}
-{{ include "gpu-telemetry.fullname" . }}-database
+{{- .Values.database.existingSecret | default (printf "%s-database" (include "gpu-telemetry.fullname" .)) -}}
 {{- end -}}
 
 {{/* The pod-level rules every component follows: not root, the runtime's default syscall filter. */}}

@@ -74,12 +74,12 @@ func main() {
 	}
 }
 
-// pingTimeout limits one attempt to reach the database; waitMin and waitMax
+// pingTimeout limits one attempt to reach the database; waitFirst and waitLongest
 // are the pause between attempts, which doubles from one to the other.
 const (
 	pingTimeout = 5 * time.Second
-	waitMin     = 500 * time.Millisecond
-	waitMax     = 10 * time.Second
+	waitFirst   = 500 * time.Millisecond
+	waitLongest = 10 * time.Second
 )
 
 // run waits for the database to be reachable, then applies the migrations.
@@ -95,7 +95,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		return err // a URL that cannot be parsed will not get better
 	}
 	defer db.Close()
-	if err := waitUntilReachable(ctx, db.Ping, logger, waitMin, waitMax); err != nil {
+	if err := waitUntilReachable(ctx, db.Ping, logger, waitFirst, waitLongest); err != nil {
 		return err
 	}
 	return store.Migrate(ctx, cfg.DatabaseURL, logger)

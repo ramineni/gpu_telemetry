@@ -114,15 +114,14 @@ func TestStreamerClientRestsAFailedBroker(t *testing.T) {
 	if n := bad.publishes.Load(); n != 1 {
 		t.Fatalf("the failing broker was tried %d times during its rest, want 1", n)
 	}
-	time.Sleep(350 * time.Millisecond)
-	for range 2 { // rotation starts on each broker once
+	// After its rest the broker is tried again, which must happen without
+	// being asked for: publishing goes on until it does.
+	require.Eventually(t, func() bool {
 		if err := p.Publish(context.Background(), msgs("b")); err != nil {
-			t.Fatal(err)
+			t.Error(err)
 		}
-	}
-	if n := bad.publishes.Load(); n != 2 {
-		t.Errorf("the broker was tried %d times in total, want 2: it should be tried again after resting", n)
-	}
+		return bad.publishes.Load() >= 2
+	}, 5*time.Second, tick, "the broker to be tried again after resting")
 }
 
 func TestStreamerClientWaitsUntilABrokerRecovers(t *testing.T) {
@@ -136,7 +135,9 @@ func TestStreamerClientWaitsUntilABrokerRecovers(t *testing.T) {
 	p := fastStreamerClient(t, Static(startStub(t, s)))
 	done := make(chan error, 1)
 	go func() { done <- p.Publish(context.Background(), msgs("a")) }()
-	time.Sleep(150 * time.Millisecond)
+	// Wait until it has tried and failed a few times, so that it is certainly
+	// in its retry loop and not yet started.
+	require.Eventually(t, func() bool { return s.publishes.Load() >= 3 }, 5*time.Second, tick, "Publish to retry")
 	select {
 	case err := <-done:
 		t.Fatalf("Publish returned %v while every broker was down", err)
@@ -283,14 +284,14 @@ func TestStreamerClientFollowsTheResolver(t *testing.T) {
 
 	// A failing or empty lookup keeps the last known brokers.
 	r.set(errTest)
-	time.Sleep(100 * time.Millisecond)
+	r.askedAgain(t, 3)
 	publish()
 	r.set(nil)
-	time.Sleep(100 * time.Millisecond)
+	r.askedAgain(t, 3)
 	publish()
 
 	r.set(nil, addrB) // a broker disappears
-	time.Sleep(150 * time.Millisecond)
+	r.askedAgain(t, 3)
 	before := a.publishes.Load()
 	for range 6 {
 		publish()
@@ -305,7 +306,7 @@ func TestStreamerClientClose(t *testing.T) {
 	p := fastStreamerClient(t, Static(startStub(t, s)))
 	done := make(chan error, 1)
 	go func() { done <- p.Publish(context.Background(), msgs("a")) }()
-	time.Sleep(100 * time.Millisecond)
+	require.Eventually(t, func() bool { return s.publishes.Load() >= 1 }, 5*time.Second, tick, "Publish to be waiting")
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -61,7 +61,7 @@ func TestWaitUntilReachableRetriesUntilTheDatabaseAnswers(t *testing.T) {
 					}
 					return nil
 				}
-				err := waitUntilReachable(ctx, ping, slog.New(slog.DiscardHandler), waitMin, waitMax)
+				err := waitUntilReachable(ctx, ping, slog.New(slog.DiscardHandler), waitFirst, waitLongest)
 				if tc.wantErr {
 					require.ErrorContains(t, err, "connection refused", "the cause stays visible")
 					assert.Greater(t, tries, 3)

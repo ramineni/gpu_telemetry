@@ -48,7 +48,7 @@ type listGPUsOutput struct {
 type telemetryInput struct {
 	UUID      string `path:"uuid" maxLength:"256" doc:"The GPU's uuid, as listed by /api/v1/gpus." example:"GPU-5fd4f087-86f3-7a43-b711-4771313afc50"`
 	StartTime string `query:"start_time" format:"date-time" doc:"Earliest reading to return, inclusive (RFC 3339). Without it, readings from the beginning. Ignored when cursor is set, because the cursor already lies inside the range." example:"2025-07-18T20:42:00Z"`
-	EndTime   string `query:"end_time" format:"date-time" doc:"Latest reading to return, inclusive (RFC 3339). Without it, readings up to now." example:"2025-07-18T20:43:00Z"`
+	EndTime   string `query:"end_time" format:"date-time" doc:"Latest reading to return, inclusive (RFC 3339). Without it there is no upper limit, so readings stamped ahead of the gateway clock (the collector accepts up to an hour ahead) are returned too." example:"2025-07-18T20:43:00Z"`
 	Limit     int    `query:"limit" default:"1000" minimum:"1" maximum:"10000" doc:"Most readings to return."`
 	Cursor    string `query:"cursor" doc:"The next_cursor of the previous response, to get the page after it. Repeat the same end_time."`
 }

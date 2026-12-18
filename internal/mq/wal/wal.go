@@ -109,6 +109,14 @@ type Stats struct {
 	Pending  int   // records not yet acknowledged
 	Bytes    int64 // disk space used by segments
 	Segments int
+	// CheckpointFailures counts failed saves of the acknowledgements. The log
+	// keeps working, but a crash now redelivers every message acknowledged
+	// since the last save that worked.
+	CheckpointFailures uint64
+	// RecoveredDroppedBytes is how much damaged data was cut from the end of
+	// the newest segment when the log was opened. Anything above zero means a
+	// crash interrupted a write. It does not change while the log runs.
+	RecoveredDroppedBytes int64
 }
 
 type appendRequest struct {
@@ -141,6 +149,9 @@ type Log struct {
 
 	ckptMu sync.Mutex
 	dirty  atomic.Bool // acknowledgements changed since the last checkpoint
+
+	ckptFailures atomic.Uint64 // failed checkpoint saves
+	droppedBytes int64         // cut from the newest segment by recovery; set before Open returns
 }
 
 // Open opens the log in opts.Dir, recovering it if needed.
@@ -231,8 +242,9 @@ func (l *Log) recover() error {
 	}
 	l.restoreAcks()
 	l.mu.Lock()
-	l.deleteAckedLocked()
+	gone := l.unlinkAckedLocked()
 	l.mu.Unlock()
+	l.deleteFiles(gone)
 	// Save now so that the checkpoint never describes records dropped above.
 	l.dirty.Store(true)
 	if err := l.checkpoint(); err != nil {
@@ -294,6 +306,7 @@ func (l *Log) loadSegment(base uint64, newest bool) (*segment, error) {
 			return nil, fmt.Errorf("%w: %s at byte %d, %d bytes after it would be dropped (a crash tears at most %d)",
 				ErrCorrupt, path, s.size, dropped, maxTornBytes)
 		}
+		l.droppedBytes += info.Size() - s.size
 		l.log.Warn("dropping incomplete data at the end of the log",
 			"segment", path, "position", s.size, "dropped_bytes", info.Size()-s.size)
 		err = errors.Join(s.f.Truncate(s.size), s.f.Sync())
@@ -316,9 +329,10 @@ func (l *Log) addSegment(base uint64) error {
 		return errors.Join(fmt.Errorf("wal: sync directory: %w", err), f.Close(), os.Remove(path))
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.segments = append(l.segments, &segment{base: base, path: path, f: l.opts.wrap(f)})
-	l.deleteAckedLocked()
+	gone := l.unlinkAckedLocked()
+	l.mu.Unlock()
+	l.deleteFiles(gone)
 	return nil
 }
 
@@ -497,17 +511,38 @@ func (l *Log) findLocked(offset uint64) (*segment, int, bool) {
 }
 
 // Read returns the payload stored at offset.
+//
+// The disk read happens outside the log's lock: a slow read must not hold up
+// appends, which need the lock to publish a flushed group, nor acknowledgements.
+// The segment may be deleted or the log closed in the meantime, so a failed
+// read is checked again afterwards to tell those apart from a disk error.
 func (l *Log) Read(offset uint64) ([]byte, error) {
 	l.mu.RLock()
-	defer l.mu.RUnlock()
 	if l.closed {
+		l.mu.RUnlock()
 		return nil, ErrClosed
 	}
 	s, i, ok := l.findLocked(offset)
 	if !ok {
+		l.mu.RUnlock()
 		return nil, ErrNotFound
 	}
-	return s.read(i)
+	loc := s.locate(i)
+	l.mu.RUnlock()
+
+	payload, err := loc.read()
+	if err == nil || errors.Is(err, ErrCorrupt) {
+		return payload, err
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	switch {
+	case l.closed:
+		return nil, ErrClosed
+	case !slices.Contains(l.segments, s):
+		return nil, ErrNotFound // acknowledged, so its segment was deleted
+	}
+	return nil, err
 }
 
 // Size returns the payload size at offset without reading it from disk. It
@@ -539,19 +574,12 @@ func (l *Log) NextPending(from uint64) (uint64, bool) {
 	return 0, false
 }
 
-// End returns the offset that the next record will get.
-func (l *Log) End() uint64 {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.segments[len(l.segments)-1].end()
-}
-
 // Ack marks offsets as done and returns how many were pending. Unknown and
 // already acknowledged offsets are ignored.
 func (l *Log) Ack(offsets []uint64) int {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
 		return 0
 	}
 	n := 0
@@ -560,35 +588,51 @@ func (l *Log) Ack(offsets []uint64) int {
 			n++
 		}
 	}
+	var gone []*segment
 	if n > 0 {
 		l.dirty.Store(true)
-		l.deleteAckedLocked()
+		gone = l.unlinkAckedLocked()
 	}
+	l.mu.Unlock()
+	l.deleteFiles(gone)
 	return n
 }
 
-// deleteAckedLocked deletes full segments that have no pending records. The
-// active segment always stays, because its name preserves the next offset.
-func (l *Log) deleteAckedLocked() {
+// unlinkAckedLocked takes the full segments that have no pending records out of
+// the list and returns them; the caller deletes their files after releasing the
+// lock, with deleteFiles. The active segment always stays, because its name
+// preserves the next offset.
+func (l *Log) unlinkAckedLocked() (gone []*segment) {
 	active := l.segments[len(l.segments)-1]
 	l.segments = slices.DeleteFunc(l.segments, func(s *segment) bool {
 		if s == active || !s.fullyAcked() {
 			return false
 		}
 		l.bytes -= s.size
-		if err := errors.Join(s.f.Close(), os.Remove(s.path)); err != nil {
-			// Harmless: the next start finds the file and tries again.
-			l.log.Warn("could not delete segment", "segment", s.path, "error", err)
-		}
+		gone = append(gone, s)
 		return true
 	})
+	return gone
+}
+
+// deleteFiles closes and removes segments that unlinkAckedLocked took out of
+// the list. It runs without the lock, because deleting a file can be slow on a
+// busy disk, and everything that reads or appends waits for that lock. Nothing
+// can reach these segments any more, since they are no longer in the list. A
+// failure is harmless: the next start finds the file and tries again.
+func (l *Log) deleteFiles(gone []*segment) {
+	for _, s := range gone {
+		if err := errors.Join(s.f.Close(), os.Remove(s.path)); err != nil {
+			l.log.Warn("could not delete segment", "segment", s.path, "error", err)
+		}
+	}
 }
 
 // Stats returns current totals.
 func (l *Log) Stats() Stats {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	st := Stats{Bytes: l.bytes, Segments: len(l.segments)}
+	st := Stats{Bytes: l.bytes, Segments: len(l.segments), CheckpointFailures: l.ckptFailures.Load(), RecoveredDroppedBytes: l.droppedBytes}
 	for _, s := range l.segments {
 		st.Pending += s.pending()
 	}

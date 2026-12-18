@@ -157,11 +157,11 @@ make docker-build IMAGE_REPO=registry.example.com/team/gpu-telemetry IMAGE_TAG=0
 One image alone, for example the broker:
 
 ```
-docker build -f deploy/docker/Dockerfile --build-arg COMPONENT=broker --target runtime -t gpu-telemetry/broker:dev .
+docker build -f deploy/docker/Dockerfile --build-arg COMPONENT=broker -t gpu-telemetry/broker:dev .
 ```
 
 - **Small and plain.** Each image is a static binary on `gcr.io/distroless/static:nonroot`, with no shell or package manager, running as user 65532. Measured size: 25 to 31 MB each.
-- **The streamer image carries the recording** (`--target streamer`, `data/*.csv` at `/data/recording.csv`). The file is 1.1 MB, over the 1 MiB limit of a ConfigMap, so it ships inside the image. Every other component uses `--target runtime`.
+- **The streamer image carries the recording** (`--target streamer`, `data/*.csv` at `/data/recording.csv`). The file is 1.1 MB, over the 1 MiB limit of a ConfigMap, so it ships inside the image. Every other component uses the default target (the plain image). The base images are pinned by digest in the Dockerfile.
 - **No BuildKit needed.** The Dockerfile avoids cache mounts, so a plain `docker build` works.
 - `VERSION` and `COMMIT` are passed through as build arguments, as for the binaries.
 

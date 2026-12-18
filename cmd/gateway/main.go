@@ -88,7 +88,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(apiA
 
 	reg := observability.NewRegistry()
 	handler := api.New(api.Options{
-		Reader: db, QueryTimeout: cfg.QueryTimeout, Logger: logger, Metrics: api.NewMetrics(reg),
+		Reader: db, QueryTimeout: cfg.QueryTimeout, MaxRequests: cfg.MaxRequests, Logger: logger, Metrics: api.NewMetrics(reg),
 	}).Handler()
 
 	apiListener, err := net.Listen("tcp", cfg.ListenAddr)

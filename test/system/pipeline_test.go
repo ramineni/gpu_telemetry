@@ -185,13 +185,18 @@ func TestNoConfirmedReadingIsLostWhenABrokerRestartsAndACollectorStops(t *testin
 	stopFirst := p.startCollector()
 	p.startCollector()
 
-	require.Eventually(t, func() bool { return p.db.Count(t, "telemetry") > 0 }, 20*time.Second, 20*time.Millisecond, "data to start flowing")
-	time.Sleep(500 * time.Millisecond)
+	// The steps are counted in confirmed passes, not in time, so the test does
+	// the same on a slow machine as on a fast one.
+	passes := func(n int) {
+		t.Helper()
+		require.Eventually(t, func() bool { return sent.count() >= n*p.rec.Readings() }, 60*time.Second, 20*time.Millisecond, "%d passes to be confirmed", n)
+	}
+	passes(1)
 	p.brokers[1].Stop(t) // a broker pod restarts
-	time.Sleep(700 * time.Millisecond)
-	stopFirst() // a collector is scaled down
+	passes(2)            // a pass went to the other two brokers
+	stopFirst()          // a collector is scaled down
 	p.brokers[1].Start(t)
-	time.Sleep(1200 * time.Millisecond)
+	passes(3)
 	stopStreamers()
 	p.startCollector() // and another is scaled up
 

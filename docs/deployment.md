@@ -55,7 +55,7 @@ Everything is created at once. The order comes from who waits for whom:
 
 1. **PostgreSQL starts** on an empty disk. It runs `10-roles.sh` once: this makes the five users and makes the migrator the owner of the database.
 2. **The migrate Job** (`cmd/migrate`) waits for PostgreSQL, up to 5 minutes, then creates the tables (migration 1) and grants each user its rights (migration 2). Helm waits for it to finish.
-3. **Collectors wait for the tables** in an init container, which asks PostgreSQL until `telemetry` exists. A collector that started earlier would fetch messages it could not save. Each fetch counts as a delivery, a broker gives up on a message after ten, and an install could use them up.
+3. **Collectors wait for the tables and their rights** in an init container, which asks PostgreSQL until the tables exist and the collector's user may insert into `telemetry` and insert into and update `gpus`. Migration `00002` skips a role that did not exist yet and never runs again, so tables alone do not prove the rights are there. A collector that started earlier would fetch messages it could not save. Each fetch counts as a delivery, a broker gives up on a message after ten, and an install could use them up.
 4. **Brokers, streamers and the gateway need no waiting.** Streamers that publish before a broker is ready drop the readings and count them (`docs/streamer.md`). A gateway without tables answers 503.
 
 **Why the migration is a plain Job and not a Helm hook.** A `pre-install` hook runs before the rest of the release is created, so it would wait for a database that is not there yet. A `post-install` hook runs only after Helm has waited for the Deployments to be ready, and a collector waiting for tables is not ready: that is a deadlock. A plain Job named for the revision avoids both. Helm waits for it (`--wait-for-jobs`).
@@ -76,6 +76,8 @@ The rights are given by migration `00002_grant_access.sql`, and a test checks th
 
 - **The Secret** `telemetry-database` has the five passwords and one URL per component. Components read their URL from it as an environment variable, so a password is in no argument list, ConfigMap or log. `test/chart` checks that no password appears outside the Secret.
 - **Passwords stay on upgrade.** The chart looks up the existing Secret and keeps its values, because the users are made only at the first start of PostgreSQL. A new password in the Secret would no longer match its user. The `collector-url` was identical before and after an upgrade (measured).
+- **Renders that cannot ask the cluster.** The lookup needs a cluster. `helm template`, `--dry-run` and GitOps tools that render first and apply later do not have one, and would make new passwords that match no user. For those, make the Secret yourself (the five `*-password` keys and the four `*-url` keys, see `values.yaml`) and name it in `database.existingSecret`; the chart then makes none.
+- **The PostgreSQL pod gets its passwords as files,** mounted from the Secret, not as environment variables, so they are not in the environment of a server that runs for months. The first-start script passes them to `psql` as variables and lets `psql` quote them, so a password of any content cannot break the SQL.
 - **Rotating a password** is therefore a manual job: change it in PostgreSQL and in the Secret, then restart the component.
 - **No TLS** between components and PostgreSQL (`sslmode=disable`). TLS is a Future Goal in `design.md`.
 
@@ -88,9 +90,13 @@ Every pod, checked by `test/chart` on every render:
 - has a **read-only root file system** (PostgreSQL excepted: it writes its socket and pid files);
 - has memory requests and limits. CPU has requests but no limit, because a limit throttles a busy process even when the node has idle CPU.
 
-Broker volumes are made writable for the image's user by `fsGroup: 65532`, and PostgreSQL's by `fsGroup: 70`. Every Go container gets `GOMEMLIMIT` at 90% of its memory limit, so that the runtime collects garbage before the kernel kills the pod.
+Broker volumes are made writable for the image's user by `fsGroup: 65532`, and PostgreSQL's by `fsGroup: 70`. A gateway being removed keeps serving for `gateway.drainSeconds` (5 s) in a `preStop` sleep, while the Service and load balancers stop sending it requests, so clients do not meet a closed port. The pod's grace period is that plus 25 s. The gateway also refuses requests beyond `gateway.maxRequests` (32) at once with `503`.
 
-The broker's gRPC port and PostgreSQL have no authentication, so `networkPolicy.enabled` (on by default) adds two NetworkPolicies: only streamers and collectors reach the brokers' port 9000, and only collectors, the gateway, the migrate Job and the retention Job reach PostgreSQL. Admin ports stay open for metrics. They have an effect only on a cluster whose network plugin enforces them. Not included: a service mesh, pod security admission labels on the namespace.
+A broker is not ready, and exits so that it restarts and recovers, when either of its logs stops on a disk failure, the message log or the dead-letter log.
+
+Every Go container gets `GOMEMLIMIT` at 90% of its memory limit, so that the runtime collects garbage before the kernel kills the pod.
+
+The broker's gRPC port and PostgreSQL have no authentication, so `networkPolicy.enabled` (on by default) adds two NetworkPolicies: only streamers and collectors reach the brokers' port 9000, and only collectors, the gateway, the migrate Job and the retention Job reach PostgreSQL. Admin ports stay open for metrics. They have an effect only on a cluster whose network plugin enforces them. The PostgreSQL container does not have a read-only root file system yet (it needs volumes for its socket directory, and that has not been tried on a cluster). Not included: a service mesh, pod security admission labels on the namespace.
 
 ## Settings
 

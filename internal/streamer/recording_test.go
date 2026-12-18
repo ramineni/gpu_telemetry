@@ -73,6 +73,17 @@ func TestLoadRecordingRefusesAFileThatIsWrong(t *testing.T) {
 		"broken CSV":        {header + `"unterminated`, "read recording"},
 		"short row":         {header + "a,b\n", "read recording"},
 		"second row is bad": {header + good + row("m2", "0", "GPU-a", "h1", "x"), "line 3"},
+
+		// The collector would reject these, so the streamer must not start.
+		"no hostname":            {header + row("m1", "0", "GPU-a", "", "1"), "line 2: the collector would reject this reading: hostname is empty"},
+		"no device":              {header + strings.Replace(good, `"nvidia0"`, `""`, 1), "device is empty"},
+		"no model":               {header + strings.Replace(good, `"NVIDIA H100 80GB HBM3"`, `""`, 1), "model_name is empty"},
+		"value is NaN":           {header + row("m1", "0", "GPU-a", "h1", "NaN"), "value is NaN"},
+		"value is infinite":      {header + row("m1", "0", "GPU-a", "h1", "+Inf"), "value is +Inf"},
+		"GPU index out of range": {header + row("m1", "40000", "GPU-a", "h1", "1"), "gpu_index 40000 is out of range"},
+		"hostname too long":      {header + row("m1", "0", "GPU-a", strings.Repeat("h", 257), "1"), "hostname is 257 bytes"},
+		"NUL in the hostname":    {header + row("m1", "0", "GPU-a", "h\x00", "1"), "hostname contains a NUL byte"},
+		"message ID too long":    {header + row(strings.Repeat("m", 200), "0", strings.Repeat("u", 100), "h1", "1"), "message ID"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec, err := LoadRecording(strings.NewReader(tc.in))

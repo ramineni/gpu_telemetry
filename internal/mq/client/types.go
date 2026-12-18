@@ -34,6 +34,9 @@ var (
 // Limits shared with the broker.
 const (
 	maxIDLen = 256
+
+	// MaxIDBytes is the longest message ID a broker accepts.
+	MaxIDBytes = maxIDLen
 	// maxCallBytes matches the broker's gRPC message limit.
 	maxCallBytes = 4 << 20
 )

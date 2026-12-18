@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"gputelemetry/internal/readingrules"
 	"gputelemetry/internal/store"
 )
 
@@ -19,15 +20,12 @@ import (
 
 var errBadCursor = errors.New("cursor is not valid; use the next_cursor of an earlier response")
 
-// maxTextBytes is the longest GPU UUID or metric name the collector stores
-// (internal/collector), so a longer one in a request cannot match anything.
-const maxTextBytes = 256
-
 // validText reports whether PostgreSQL can take s as text: valid UTF-8 and no
 // NUL byte. Without this check such a value reaches the database, which
 // refuses it, and the gateway would report that as the database being down.
 func validText(s string) bool {
-	return len(s) <= maxTextBytes && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+	// Text longer than the collector stores cannot match anything.
+	return len(s) <= readingrules.MaxTextBytes && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
 // The earliest and latest times a cursor may hold. They are far wider than any

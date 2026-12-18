@@ -5,6 +5,12 @@
 # makes one user for each part of the pipeline, with the rights of
 # docs/database.md (Access). The migration then gives each its rights on the
 # tables (migration 00002). It does not run on later starts.
+#
+# The passwords reach the script as files of the Secret, not as environment
+# variables, so they are not in the process environment of a long-running
+# server. psql gets them as variables and quotes them itself (:'name'), so a
+# password of any content, such as one in an existing Secret, cannot break the
+# SQL. The heredoc is quoted, so the shell expands nothing in it.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,13 +21,19 @@ data:
   10-roles.sh: |
     #!/bin/sh
     set -eu
-    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
-    CREATE ROLE telemetry_migrator  LOGIN PASSWORD '$MIGRATE_PASSWORD';
-    CREATE ROLE telemetry_collector LOGIN PASSWORD '$COLLECTOR_PASSWORD';
-    CREATE ROLE telemetry_gateway   LOGIN PASSWORD '$GATEWAY_PASSWORD';
-    CREATE ROLE telemetry_retention LOGIN PASSWORD '$RETENTION_PASSWORD';
+    secrets=${DATABASE_SECRETS_DIR:-/etc/database-secrets}
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      -v dbname="$POSTGRES_DB" \
+      -v migrate_pw="$(cat "$secrets/migrate-password")" \
+      -v collector_pw="$(cat "$secrets/collector-password")" \
+      -v gateway_pw="$(cat "$secrets/gateway-password")" \
+      -v retention_pw="$(cat "$secrets/retention-password")" <<'SQL'
+    CREATE ROLE telemetry_migrator  LOGIN PASSWORD :'migrate_pw';
+    CREATE ROLE telemetry_collector LOGIN PASSWORD :'collector_pw';
+    CREATE ROLE telemetry_gateway   LOGIN PASSWORD :'gateway_pw';
+    CREATE ROLE telemetry_retention LOGIN PASSWORD :'retention_pw';
     -- The migrator owns the database, and so the right to create tables in it.
-    ALTER DATABASE "$POSTGRES_DB" OWNER TO telemetry_migrator;
+    ALTER DATABASE :"dbname" OWNER TO telemetry_migrator;
     SQL
 ---
 # Clients reach PostgreSQL by this name.
@@ -75,10 +87,9 @@ spec:
             - { name: POSTGRES_USER, value: postgres }
             # A subdirectory, because a new volume may hold a lost+found directory.
             - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
-            {{- range $env, $key := dict "POSTGRES_PASSWORD" "postgres-password" "MIGRATE_PASSWORD" "migrate-password" "COLLECTOR_PASSWORD" "collector-password" "GATEWAY_PASSWORD" "gateway-password" "RETENTION_PASSWORD" "retention-password" }}
-            - name: {{ $env }}
-              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: {{ $key }} } }
-            {{- end }}
+            # Passwords are files of the Secret (see the volume below), which the
+            # image's entrypoint reads. They are not environment variables.
+            - { name: POSTGRES_PASSWORD_FILE, value: /etc/database-secrets/postgres-password }
           readinessProbe:
             exec: { command: ["pg_isready", "-U", "postgres", "-d", "telemetry"] }
             periodSeconds: 5
@@ -94,11 +105,22 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-            # Not read-only: PostgreSQL writes its socket and pid files.
+            # Not read-only: PostgreSQL writes its socket file outside the
+            # data directory, and a read-only root with emptyDir volumes for
+            # that has not been tried on a cluster. A future goal.
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
             - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            - { name: passwords, mountPath: /etc/database-secrets, readOnly: true }
       volumes:
+        - name: passwords
+          secret:
+            secretName: {{ $secret }}
+            defaultMode: 0440   # readable by the group fsGroup gives the postgres user
+            items:
+              {{- range list "postgres" "migrate" "collector" "gateway" "retention" }}
+              - { key: {{ . }}-password, path: {{ . }}-password }
+              {{- end }}
         - name: init
           configMap:
             name: {{ $fullname }}-postgres-init

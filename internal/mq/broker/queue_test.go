@@ -578,7 +578,8 @@ func TestManyMessagesGivingUpTogetherShareDeadLetterWrites(t *testing.T) {
 	run(t, func(o *Options) { o.MaxAttempts = 1; o.DeadLetter = dead }, func(e *env) {
 		const n = 300
 		e.publish(0, n)
-		for got := 0; got < n; got += len(e.fetch(500)) {
+		for got := 0; got < n; {
+			got += len(e.fetch(500)) // all of them are leased, and none is acknowledged
 		}
 		time.Sleep(ttl) // every lease expires with no attempts left
 		e.fetch(1)
@@ -641,6 +642,67 @@ func (h readHook) Read(offset uint64) ([]byte, error) {
 		h.onRead(offset)
 	}
 	return h.Log.Read(offset)
+}
+
+// Each unreadable message pins a segment, so only a few are kept. The rest are
+// acknowledged, which lets their segments go, and counted as lost.
+func TestUnreadableMessagesBeyondTheCapAreDroppedAndCounted(t *testing.T) {
+	run(t, func(o *Options) { o.MaxQuarantined = 1 }, func(e *env) {
+		e.publish(0, 3)
+		const recordSize = 16 + 1 + 2 + 2
+		f, err := os.OpenFile(filepath.Join(e.dir, "main", fmt.Sprintf("%020d.seg", 0)), os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range []int64{0, 1} { // damage the payloads of messages 0 and 1
+			if _, err := f.WriteAt([]byte{0xff}, i*recordSize+16+4); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = f.Close()
+
+		wantOffsets(t, e.fetch(10), 2)
+		st := e.q.Stats()
+		if st.Quarantined != 1 || st.Lost != 1 || st.Pending != 2 {
+			t.Fatalf("stats = %+v, want 1 kept, 1 lost and 2 pending (the kept one and the leased one)", st)
+		}
+	})
+}
+
+// A Fetch that wakes several times while it waits, each time for something
+// that gives it nothing to hand out, must still end when the next lease expires.
+func TestFetchWakingRepeatedlyStillEndsWhenALeaseExpires(t *testing.T) {
+	run(t, func(o *Options) { o.MaxFetchWait = 2 * time.Minute }, func(e *env) {
+		e.publish(0, 3)
+		held := e.fetch(3)
+		got := make(chan []Delivery, 1)
+		go func() {
+			ds, err := e.q.Fetch(context.Background(), 5, 3*ttl)
+			if err != nil {
+				t.Error(err)
+			}
+			got <- ds
+		}()
+		synctest.Wait()
+		for _, d := range held[1:] { // two wakes, each with nothing to hand out
+			e.ack(d)
+			synctest.Wait()
+			select {
+			case ds := <-got:
+				t.Fatalf("Fetch returned %v before any lease expired", offsets(ds))
+			default:
+			}
+		}
+		time.Sleep(ttl + time.Second) // the lease of message 0 expires
+		synctest.Wait()
+		select {
+		case ds := <-got:
+			wantOffsets(t, ds, 0)
+			wantAttempts(t, ds, 2)
+		default:
+			t.Fatal("Fetch did not return the redelivered message")
+		}
+	})
 }
 
 func TestMessageAckedWhileBeingReadIsLeftOut(t *testing.T) {
@@ -786,8 +848,10 @@ func TestFullLogRejectsPublish(t *testing.T) {
 	})
 }
 
-func TestClosedQueueRejectsRequests(t *testing.T) {
+func TestClosedQueueRejectsPublishAndFetchButTakesAcks(t *testing.T) {
 	run(t, nil, func(e *env) {
+		e.publish(0, 2)
+		held := e.fetch(2)
 		e.q.Close()
 		e.q.Close() // safe to repeat
 		if _, err := e.q.Publish(context.Background(), []Message{{ID: "a"}}); !errors.Is(err, ErrClosed) {
@@ -796,8 +860,14 @@ func TestClosedQueueRejectsRequests(t *testing.T) {
 		if _, err := e.q.Fetch(context.Background(), 1, 0); !errors.Is(err, ErrClosed) {
 			t.Errorf("Fetch: %v, want ErrClosed", err)
 		}
-		if _, err := e.q.Ack(e.q.LogID(), []uint64{0}); !errors.Is(err, ErrClosed) {
-			t.Errorf("Ack: %v, want ErrClosed", err)
+		// A collector that saved its batch just before shutdown can still say so,
+		// or the batch would be saved again after the restart.
+		n, err := e.q.Ack(e.q.LogID(), []uint64{held[0].Offset, held[1].Offset})
+		if err != nil || n != 2 {
+			t.Errorf("Ack = %d, %v, want 2, nil", n, err)
+		}
+		if got := e.q.Stats().Pending; got != 0 {
+			t.Errorf("pending = %d after the acks, want 0", got)
 		}
 	})
 }

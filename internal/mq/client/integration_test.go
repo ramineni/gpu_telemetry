@@ -42,6 +42,11 @@ func TestEveryPublishedMessageIsConsumedDespiteABrokerRestart(t *testing.T) {
 	}
 
 	var published atomic.Int64
+	// Every streamer stops at the same batch until the test has stopped a broker,
+	// so that the broker goes down while publishing is in progress, whatever the
+	// speed of the machine.
+	var atWaypoint atomic.Int64
+	brokerDown := make(chan struct{})
 	var wg sync.WaitGroup
 	for p := range streamers {
 		wg.Go(func() {
@@ -49,6 +54,10 @@ func TestEveryPublishedMessageIsConsumedDespiteABrokerRestart(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			for n := range batchesEach {
+				if n == batchesEach/3 {
+					atWaypoint.Add(1)
+					<-brokerDown
+				}
 				batch := make([]Message, perBatch)
 				for i := range batch {
 					batch[i] = Message{ID: fmt.Sprintf("p%d-b%d-m%d", p, n, i), Payload: []byte("data")}
@@ -58,15 +67,16 @@ func TestEveryPublishedMessageIsConsumedDespiteABrokerRestart(t *testing.T) {
 					return
 				}
 				published.Add(1)
-				time.Sleep(5 * time.Millisecond)
 			}
 		})
 	}
 
-	// Stop one broker a third of the way through, and bring it back later.
-	require.Eventually(t, func() bool { return published.Load() >= streamers*batchesEach/3 }, 20*time.Second, tick, "a third of the batches")
+	// Stop one broker a third of the way through, and bring it back after
+	// another third of the batches went to the other two.
+	require.Eventually(t, func() bool { return atWaypoint.Load() == streamers }, 20*time.Second, tick, "every streamer a third of the way")
 	brokers[1].Stop(t)
-	time.Sleep(300 * time.Millisecond)
+	close(brokerDown)
+	require.Eventually(t, func() bool { return published.Load() >= streamers*batchesEach*2/3 }, 20*time.Second, tick, "two thirds of the batches")
 	brokers[1].Start(t)
 	wg.Wait()
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +51,57 @@ func TestParseConfigEnvironmentAndFlags(t *testing.T) {
 	}
 	if c.MaxAttempts != 7 {
 		t.Errorf("MaxAttempts = %d, want 7: a flag must override the environment", c.MaxAttempts)
+	}
+}
+
+// failedLog is a log whose disk has failed, or has not yet.
+type failedLog chan struct{}
+
+func (f failedLog) Failed() <-chan struct{} { return f }
+
+// The broker leaves the Service when it cannot take work. A failed dead-letter
+// log counts: the broker is about to exit and restart, and until then it must
+// not be sent more.
+func TestReadinessFollowsShutdownAndBothLogs(t *testing.T) {
+	tests := map[string]struct {
+		shuttingDown bool
+		recovering   bool // the logs are not open yet
+		mainFailed   bool
+		deadFailed   bool
+		want         string // part of the error, or "" for ready
+	}{
+		"healthy":                {},
+		"recovering":             {recovering: true, want: "recovering"},
+		"shutting down":          {shuttingDown: true, want: "shutting down"},
+		"message log failed":     {mainFailed: true, want: "message log"},
+		"dead-letter log failed": {deadFailed: true, want: "dead-letter log"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			mainLog, deadLog := make(failedLog), make(failedLog)
+			if tc.mainFailed {
+				close(mainLog)
+			}
+			if tc.deadFailed {
+				close(deadLog)
+			}
+			var shuttingDown atomic.Bool
+			shuttingDown.Store(tc.shuttingDown)
+			var logs atomic.Pointer[logPair]
+			if !tc.recovering {
+				logs.Store(&logPair{main: mainLog, dead: deadLog})
+			}
+			err := readiness(&shuttingDown, &logs)()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("readiness = %v, want ready", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("readiness = %v, want an error mentioning %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -160,6 +212,25 @@ func ids(ds []*mqv1.Delivery) []string {
 	return out
 }
 
+// waitForMetric waits until the admin address serves a /metrics line that
+// contains want.
+func waitForMetric(t *testing.T, adminAddr, want string) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, body := httpGet(t, "http://"+adminAddr+"/metrics"); strings.Contains(body, want) {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("/metrics never showed %q", want)
+		case <-tick.C:
+		}
+	}
+}
+
 // The whole broker over real sockets, including a restart on the same disk.
 func TestBrokerServesSurvivesRestartAndShutsDownCleanly(t *testing.T) {
 	dir := t.TempDir()
@@ -228,7 +299,10 @@ func TestBrokerServesSurvivesRestartAndShutsDownCleanly(t *testing.T) {
 		_, err := c.Fetch(ctx, &mqv1.FetchRequest{MaxWait: durationpb.New(20 * time.Second)})
 		waiting <- err
 	}()
-	time.Sleep(200 * time.Millisecond)
+	// Shut down only once the broker has started that second Fetch, so the test
+	// really has a fetch waiting. The first Fetch above is the first one counted.
+	waitForMetric(t, b.adminAddr,
+		`grpc_server_started_total{grpc_method="Fetch",grpc_service="mq.v1.QueueService",grpc_type="unary"} 2`)
 	start := time.Now()
 	if err := b.stop(t); err != nil {
 		t.Fatalf("shutdown returned %v", err)

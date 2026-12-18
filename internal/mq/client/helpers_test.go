@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -141,6 +142,15 @@ type fakeResolver struct {
 	mu    sync.Mutex
 	addrs []string
 	err   error
+	asked atomic.Int64 // calls to Addresses
+}
+
+// askedAgain waits until the client has asked the resolver n more times, and
+// has therefore acted on every answer but the last of them.
+func (f *fakeResolver) askedAgain(t *testing.T, n int64) {
+	t.Helper()
+	want := f.asked.Load() + n
+	require.Eventually(t, func() bool { return f.asked.Load() >= want }, 5*time.Second, tick, "the resolver to be asked %d more times", n)
 }
 
 func (f *fakeResolver) set(err error, addrs ...string) {
@@ -150,6 +160,7 @@ func (f *fakeResolver) set(err error, addrs ...string) {
 }
 
 func (f *fakeResolver) Addresses(context.Context) ([]string, error) {
+	f.asked.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.addrs...), f.err

@@ -36,6 +36,15 @@ func TestDNSPeers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"10.0.0.1", "10.0.0.3"}, got)
 
+	// A dual-stack Service lists each pod twice. Counting both would make every
+	// pod two streamers, and each would take a different share of the GPUs.
+	d.lookup = func(context.Context, string) ([]string, error) {
+		return []string{"fd00::3", "10.0.0.3", "fd00::1", "10.0.0.1"}, nil
+	}
+	got, err = d.Peers(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.0.0.1", "10.0.0.3"}, got, "one address per pod")
+
 	cause := errors.New("no such host")
 	d.lookup = func(context.Context, string) ([]string, error) { return nil, cause }
 	_, err = d.Peers(context.Background())

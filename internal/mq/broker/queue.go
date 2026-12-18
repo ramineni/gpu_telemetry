@@ -65,6 +65,11 @@ type Options struct {
 	MaxBatchMessages int           // per Publish or Fetch; default 1,000
 	MaxBatchBytes    int           // per Publish or Fetch; default 1 MiB
 	MaxFetchWait     time.Duration // longest a Fetch may wait; default 20 s
+	// MaxQuarantined is how many unreadable messages are kept on disk for an
+	// operator; default 16. Each can pin a whole segment, so the number must
+	// be small. Beyond it an unreadable message is acknowledged and counted as
+	// lost, so that a failing disk cannot fill the broker with pinned segments.
+	MaxQuarantined int
 
 	Logger *slog.Logger // default slog.Default()
 }
@@ -94,11 +99,14 @@ func (o *Options) setDefaults() error {
 	if o.MaxFetchWait == 0 {
 		o.MaxFetchWait = 20 * time.Second
 	}
+	if o.MaxQuarantined == 0 {
+		o.MaxQuarantined = 16
+	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
 	if o.LeaseTTL < 0 || o.MaxLeased < 0 || o.MaxInflight < 0 || o.MaxAttempts < 0 || o.MaxBatchMessages < 0 ||
-		o.MaxBatchBytes < 0 || o.MaxFetchWait < 0 {
+		o.MaxBatchBytes < 0 || o.MaxFetchWait < 0 || o.MaxQuarantined < 0 {
 		return errors.New("broker: options must not be negative")
 	}
 	return nil
@@ -125,9 +133,11 @@ type Stats struct {
 	Leased      int // currently held by a collector
 	Redelivery  int // expired and waiting to be handed out again
 	Quarantined int // unreadable messages that are skipped but kept on disk
+	Waiting     int // Fetch calls waiting for a message: collectors with nothing to do
 
 	Published, Delivered, Redelivered, Acked, Expired uint64
 	DeadLettered, DeadLetterDropped, BusyRejections   uint64
+	Lost                                              uint64 // unreadable messages dropped because MaxQuarantined was reached
 }
 
 // Queue leases messages from a Log to collectors. It is safe for concurrent use.
@@ -152,7 +162,8 @@ type Queue struct {
 	slots       chan struct{}       // one token per Publish in flight
 
 	published, delivered, redelivered, acked, expired atomic.Uint64
-	deadLettered, deadDropped, busy                   atomic.Uint64
+	deadLettered, deadDropped, busy, lost             atomic.Uint64
+	waiting                                           atomic.Int32 // Fetch calls inside their wait
 }
 
 // New creates a Queue over the logs in opts.
@@ -180,8 +191,11 @@ func (q *Queue) LeaseTTL() time.Duration { return q.opts.LeaseTTL }
 // LogID identifies the underlying log. Collectors send it back with Ack.
 func (q *Queue) LogID() string { return q.id }
 
-// Close wakes every waiting Fetch with ErrClosed and rejects further requests.
-// It does not close the logs; the caller owns them.
+// Close wakes every waiting Fetch with ErrClosed and rejects further Publish
+// and Fetch calls. Ack is still accepted: a collector that saved a batch just
+// before shutdown must be able to say so, or the batch is saved again after the
+// restart. It does not close the logs; the caller owns them, and must stop
+// serving requests before it closes them.
 func (q *Queue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -269,6 +283,7 @@ func (q *Queue) Fetch(ctx context.Context, n int, wait time.Duration) ([]Deliver
 	wait = min(max(wait, 0), q.opts.MaxFetchWait)
 
 	var timeout <-chan time.Time
+	var expiry *time.Timer // ends the next lease; made when first needed
 	if wait > 0 {
 		t := time.NewTimer(wait)
 		defer t.Stop()
@@ -292,19 +307,32 @@ func (q *Queue) Fetch(ctx context.Context, n int, wait time.Duration) ([]Deliver
 		}
 		var expiryC <-chan time.Time
 		if !next.IsZero() {
-			t := time.NewTimer(time.Until(next))
-			defer t.Stop()
-			expiryC = t.C
+			// One timer for the whole call, reset on each wake, instead of a
+			// new timer and a deferred Stop per wake.
+			if expiry == nil {
+				expiry = time.NewTimer(time.Until(next))
+				defer expiry.Stop()
+			} else {
+				expiry.Reset(time.Until(next))
+			}
+			expiryC = expiry.C
 		}
+		var end bool
+		var endErr error
+		q.waiting.Add(1)
 		select {
 		case <-wake:
 		case <-expiryC:
 		case <-timeout:
-			return nil, nil
+			end = true
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			end, endErr = true, ctx.Err()
 		case <-q.closing:
-			return nil, ErrClosed
+			end, endErr = true, ErrClosed
+		}
+		q.waiting.Add(-1)
+		if end {
+			return nil, endErr
 		}
 	}
 }
@@ -339,6 +367,9 @@ func (q *Queue) reserve(n int) (picked []pick, wake <-chan struct{}, next time.T
 		size, ok := q.log.Size(off)
 		if !ok { // acknowledged or gone: nothing to hand out
 			q.skipLocked(off, again)
+			if again {
+				delete(q.state, off) // it cannot be redelivered, so forget it, or the entry would stay for good
+			}
 			continue
 		}
 		if len(picked) > 0 && bytes+size > q.opts.MaxBatchBytes {
@@ -498,11 +529,24 @@ func (q *Queue) load(picked []pick) ([]Delivery, error) {
 
 // quarantine stops a message that cannot be read from being handed out. It
 // stays on disk, so its segment is kept until an operator deals with it.
+//
+// Only MaxQuarantined messages are kept this way, because each pins its
+// segment and a failing disk could otherwise pin them all. Beyond that the
+// message is acknowledged, which lets its segment go, and counted as lost: the
+// pipeline favours availability over keeping one damaged reading.
 func (q *Queue) quarantine(off uint64, why string, err error) {
-	q.lg.Error("skipping unreadable message; it stays on disk", "offset", off, "reason", why, "error", err)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.forgetLocked(off)
+	if len(q.quarantined) >= q.opts.MaxQuarantined {
+		q.lost.Add(1)
+		q.lg.Error("too many unreadable messages to keep; dropping this one",
+			"offset", off, "reason", why, "error", err, "kept", len(q.quarantined))
+		q.log.Ack([]uint64{off})
+		q.notifyLocked()
+		return
+	}
+	q.lg.Error("skipping unreadable message; it stays on disk", "offset", off, "reason", why, "error", err)
 	q.quarantined[off] = struct{}{}
 }
 
@@ -575,9 +619,9 @@ func (q *Queue) storeDeadLetters(offs []uint64, recs [][]byte) {
 }
 
 // Ack marks messages as done and returns how many were newly acknowledged. It
-// is accepted even if the lease has expired, because the work was finished.
-// Offsets that are unknown or already done are ignored. More offsets than
-// MaxBatchMessages is refused with ErrInvalid.
+// is accepted even if the lease has expired, because the work was finished, and
+// even after Close (see Close). Offsets that are unknown or already done are
+// ignored. More offsets than MaxBatchMessages is refused with ErrInvalid.
 //
 // logID must be the value of LogID, so that an Ack meant for a log that has
 // since been replaced is refused instead of removing the wrong message.
@@ -590,20 +634,22 @@ func (q *Queue) Ack(logID string, offsets []uint64) (int, error) {
 	if len(offsets) > q.opts.MaxBatchMessages {
 		return 0, fmt.Errorf("%w: %d offsets, limit is %d", ErrInvalid, len(offsets), q.opts.MaxBatchMessages)
 	}
+	// The queue forgets the messages first, under its lock, so that none of them
+	// is handed out again. Marking them in the log comes after the lock is
+	// released: it may delete a segment file, which can be slow on a busy disk,
+	// and every Fetch and Publish waits for this lock. In between, a message
+	// that was never leased could still be handed out once more; that is a
+	// repeat, which the database discards.
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return 0, ErrClosed
-	}
 	for _, off := range offsets {
 		q.forgetLocked(off)
 		delete(q.quarantined, off)
 	}
+	q.notifyLocked() // room under the lease cap may have opened up
+	q.mu.Unlock()
+
 	n := q.log.Ack(offsets)
-	if n > 0 {
-		q.acked.Add(uint64(n))
-		q.notifyLocked() // room under the lease cap may have opened up
-	}
+	q.acked.Add(uint64(n))
 	return n, nil
 }
 
@@ -622,5 +668,7 @@ func (q *Queue) Stats() Stats {
 	s.Published, s.Delivered, s.Redelivered = q.published.Load(), q.delivered.Load(), q.redelivered.Load()
 	s.Acked, s.Expired = q.acked.Load(), q.expired.Load()
 	s.DeadLettered, s.DeadLetterDropped, s.BusyRejections = q.deadLettered.Load(), q.deadDropped.Load(), q.busy.Load()
+	s.Lost = q.lost.Load()
+	s.Waiting = int(q.waiting.Load())
 	return s
 }

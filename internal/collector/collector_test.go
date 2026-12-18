@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"gputelemetry/internal/mq/client"
+	"gputelemetry/internal/readingrules"
 	"gputelemetry/internal/store"
 	telemetryv1 "gputelemetry/proto/telemetry/v1"
 )
@@ -137,7 +138,7 @@ func TestReadingFromMessageRejectsWhatTheDatabaseCannotTake(t *testing.T) {
 		{"impossible time", change(func(r *telemetryv1.Reading) { r.Timestamp = &timestamppb.Timestamp{Seconds: 1 << 40} }), reasonBadTimestamp, "invalid"},
 		{"clock far ahead", change(func(r *telemetryv1.Reading) { r.Timestamp = timestamppb.New(now.Add(time.Hour + time.Second)) }), reasonBadTimestamp, "ahead"},
 		{"NUL byte", change(func(r *telemetryv1.Reading) { r.Pod = "a\x00b" }), reasonBadText, "NUL"},
-		{"text too long", change(func(r *telemetryv1.Reading) { r.Hostname = strings.Repeat("h", maxTextBytes+1) }), reasonBadText, "hostname"},
+		{"text too long", change(func(r *telemetryv1.Reading) { r.Hostname = strings.Repeat("h", readingrules.MaxTextBytes+1) }), reasonBadText, "hostname"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -160,7 +161,7 @@ func TestReadingFromMessageAcceptsTheEdges(t *testing.T) {
 		"an hour ahead":      func(r *telemetryv1.Reading) { r.Timestamp = timestamppb.New(now.Add(time.Hour)) },
 		"an old reading":     func(r *telemetryv1.Reading) { r.Timestamp = timestamppb.New(now.Add(-72 * time.Hour)) },
 		"slot 32767":         func(r *telemetryv1.Reading) { r.GpuIndex = math.MaxInt16 },
-		"longest text":       func(r *telemetryv1.Reading) { r.Hostname = strings.Repeat("h", maxTextBytes) },
+		"longest text":       func(r *telemetryv1.Reading) { r.Hostname = strings.Repeat("h", readingrules.MaxTextBytes) },
 		"zero value":         func(r *telemetryv1.Reading) { r.Value = 0 },
 		"negative value":     func(r *telemetryv1.Reading) { r.Value = -1.5 },
 		"no optional fields": func(r *telemetryv1.Reading) { r.DriverVersion, r.Namespace, r.Pod, r.Container = "", "", "", "" },

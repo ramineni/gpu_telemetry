@@ -80,19 +80,32 @@ func (db *TelemetryDB) Ping(ctx context.Context) error {
 	return nil
 }
 
-// CheckWritable reports whether the database can take writes: it is reachable
-// and is not a standby or in read-only mode. A collector uses it to decide
-// whether fetching makes sense, because a batch that cannot be saved still
-// uses up a delivery attempt, and Ping does not notice a read-only database.
-// It writes nothing. A full disk or a missing grant still goes unnoticed; the
-// collector's cooldown after failed batches covers those.
+// checkWritableSQL asks, in one round trip, whether transactions are read-only
+// and whether this user may do what SaveReadings does. A table that does not
+// exist makes has_table_privilege fail, which is also "cannot save".
+const checkWritableSQL = `
+SELECT current_setting('transaction_read_only'),
+       has_table_privilege('gpus', 'INSERT') AND has_table_privilege('gpus', 'UPDATE'),
+       has_table_privilege('telemetry', 'INSERT')`
+
+// CheckWritable reports whether SaveReadings can work: the database is
+// reachable, is not a standby or in read-only mode, the tables exist and this
+// user may write to them. A collector uses it to decide whether fetching makes
+// sense, because a batch that cannot be saved still uses up a delivery
+// attempt, and Ping does not notice a read-only database or a missing grant.
+// It writes nothing. A full disk still goes unnoticed; the collector's
+// cooldown after failed batches covers that.
 func (db *TelemetryDB) CheckWritable(ctx context.Context) error {
 	var readOnly string
-	if err := db.pool.QueryRow(ctx, "SHOW transaction_read_only").Scan(&readOnly); err != nil {
+	var gpusOK, telemetryOK bool
+	if err := db.pool.QueryRow(ctx, checkWritableSQL).Scan(&readOnly, &gpusOK, &telemetryOK); err != nil {
 		return fmt.Errorf("store: check database: %w", err)
 	}
-	if readOnly != "off" {
+	switch {
+	case readOnly != "off":
 		return errors.New("store: database is read-only")
+	case !gpusOK || !telemetryOK:
+		return errors.New("store: this database user may not write to the gpus and telemetry tables")
 	}
 	return nil
 }

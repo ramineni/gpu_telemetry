@@ -11,9 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strconv"
 	"unicode/utf8"
+
+	"gputelemetry/internal/mq/client"
+	"gputelemetry/internal/readingrules"
 )
 
 // MetricValue is one metric of a GPU as it appears in the recording.
@@ -123,6 +127,16 @@ func LoadRecording(r io.Reader) (*Recording, error) {
 		}
 		if gpu.UUID == "" || metric.Name == "" {
 			return nil, fmt.Errorf("recording line %d: uuid and metric_name must not be empty", line)
+		}
+		// The collector refuses a reading with an empty detail, text it cannot
+		// store, or a value it cannot use, and the broker refuses a long ID.
+		// Such a row would be streamed every pass and only counted as rejected
+		// downstream, so the streamer refuses to start with it.
+		if f := readingrules.Check(readingOf(&gpu, metric, nil)); f != nil {
+			return nil, fmt.Errorf("recording line %d: the collector would reject this reading: %s", line, f.Detail)
+		}
+		if n := len(messageID(gpu.UUID, metric.Name, math.MinInt64)); n > client.MaxIDBytes {
+			return nil, fmt.Errorf("recording line %d: the message ID of %s would be %d bytes, the brokers' limit is %d", line, metric.Name, n, client.MaxIDBytes)
 		}
 		if _, dup := seen[[2]string{gpu.UUID, metric.Name}]; dup {
 			return nil, fmt.Errorf("recording line %d: %s appears twice for %s", line, metric.Name, gpu.UUID)

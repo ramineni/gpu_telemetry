@@ -5,8 +5,10 @@ import (
 	"errors"
 	"math"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"gputelemetry/internal/mq/wal"
@@ -21,6 +23,31 @@ type Server struct {
 
 // NewServer returns the gRPC service for q.
 func NewServer(q *Queue) *Server { return &Server{q: q} }
+
+// LimitPublishes returns a server option that answers RESOURCE_EXHAUSTED to a
+// Publish as soon as its headers arrive, if the queue's limit of publishes in
+// flight (Options.MaxInflight) is already reached. The queue enforces the same
+// limit, but only after gRPC has read and decoded the whole request, up to the
+// server's message size limit; this makes the limit bound that memory too.
+//
+// A slot is held until the stream ends, which is when its context is cancelled,
+// so it is also freed when the connection drops or the deadline passes.
+func (s *Server) LimitPublishes() grpc.ServerOption {
+	slots := make(chan struct{}, s.q.opts.MaxInflight)
+	return grpc.InTapHandle(func(ctx context.Context, info *tap.Info) (context.Context, error) {
+		if info.FullMethodName != mqv1.QueueService_Publish_FullMethodName {
+			return ctx, nil
+		}
+		select {
+		case slots <- struct{}{}:
+			context.AfterFunc(ctx, func() { <-slots })
+			return ctx, nil
+		default:
+			s.q.busy.Add(1)
+			return ctx, status.Error(codes.ResourceExhausted, "broker is busy")
+		}
+	})
+}
 
 // Publish implements mqv1.QueueServiceServer.
 func (s *Server) Publish(ctx context.Context, req *mqv1.PublishRequest) (*mqv1.PublishResponse, error) {

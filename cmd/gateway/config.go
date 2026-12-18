@@ -21,6 +21,7 @@ type Config struct {
 	DatabaseURL   string // holds the password; never logged
 	DatabaseConns int
 	QueryTimeout  time.Duration
+	MaxRequests   int
 	ShutdownGrace time.Duration
 	LogLevel      string
 	LogFormat     string
@@ -35,6 +36,7 @@ func parseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.StringVar(&c.DatabaseURL, "database-url", "", "PostgreSQL connection URL (required), for a read-only user. Prefer the GATEWAY_DATABASE_URL variable, so that the password stays out of the process list")
 	fs.IntVar(&c.DatabaseConns, "database-conns", 10, "most database connections this gateway opens")
 	fs.DurationVar(&c.QueryTimeout, "query-timeout", api.DefaultQueryTimeout, "how long one request may wait for the database before it gets 503")
+	fs.IntVar(&c.MaxRequests, "max-requests", api.DefaultMaxRequests, "requests worked on at once; more are refused with 503 at once, which bounds memory")
 	fs.DurationVar(&c.ShutdownGrace, "shutdown-grace", 10*time.Second, "how long requests in progress may finish on shutdown")
 	fs.StringVar(&c.LogLevel, "log-level", "info", "debug, info, warn or error")
 	fs.StringVar(&c.LogFormat, "log-format", "json", "json or text")
@@ -52,6 +54,8 @@ func (c Config) validate() error {
 		return fmt.Errorf("database-conns must be positive")
 	case c.QueryTimeout <= 0 || c.ShutdownGrace <= 0:
 		return errors.New("query-timeout and shutdown-grace must be positive")
+	case c.MaxRequests <= 0:
+		return errors.New("max-requests must be positive")
 	}
 	return nil
 }

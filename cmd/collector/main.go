@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/singleflight"
 
 	"gputelemetry/internal/collector"
@@ -28,15 +29,15 @@ import (
 // databaseCheckTimeout limits one check of the database.
 const databaseCheckTimeout = 2 * time.Second
 
-// The gate closes for databaseCooldownMin after a batch fails to save, doubling
-// with each further failure up to databaseCooldownMax. The check of the
+// The gate closes for databaseCooldownFirst after a batch fails to save, doubling
+// with each further failure up to databaseCooldownLongest. The check of the
 // database catches an unreachable or read-only database; the cooldown covers
 // what it cannot see (a full disk, a missing grant, a schema mismatch) by
 // spreading out the delivery attempts those failures use up. Ten attempts then
 // take minutes, not seconds, which is time to notice collector_save_errors_total.
 const (
-	databaseCooldownMin = time.Second
-	databaseCooldownMax = 30 * time.Second
+	databaseCooldownFirst   = time.Second
+	databaseCooldownLongest = 30 * time.Second
 )
 
 // databaseCheckAge is how long a successful check is trusted. Without it every
@@ -86,6 +87,10 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger, onReady func(admi
 	database := newDatabaseCheck(db.CheckWritable, databaseCheckTimeout, databaseCheckAge)
 
 	reg := observability.NewRegistry()
+	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "collector_fetching_paused",
+		Help: "1 while the collector does not fetch, because the database cannot take writes or a batch just failed to save.",
+	}, database.paused))
 	var resolver client.Resolver
 	if len(cfg.BrokerAddrs) > 0 {
 		resolver = client.Static(cfg.BrokerAddrs...)
@@ -166,9 +171,10 @@ func exitedEarly(name string, err error) error {
 }
 
 // databaseCheck decides whether the collector may fetch. It asks the database
-// whether it can take writes, and remembers a success for a short time.
-// Failures are not remembered: the next caller asks again, so recovery is
-// noticed at once. Concurrent callers share one check.
+// whether it can take writes, and remembers the answer for a short time, a
+// failure as well as a success: several broker loops ask at once and again
+// every second while the database is down, and one check a second is enough.
+// Concurrent callers share one check.
 //
 // It also hears how batches end (watch). After a batch fails to save it keeps
 // the gate closed for a cooldown that grows with repeated failures, even if
@@ -179,7 +185,8 @@ type databaseCheck struct {
 	maxAge  time.Duration
 
 	mu          sync.Mutex
-	okAt        time.Time
+	checkedAt   time.Time     // when the last check ended; zero after a batch failed
+	checkErr    error         // the last check's answer
 	closedUntil time.Time     // the gate stays closed until then
 	cooldown    time.Duration // length of the current closure; zero when saves work
 	flight      singleflight.Group
@@ -202,28 +209,40 @@ func (d *databaseCheck) check(ctx context.Context) error {
 	return d.probe(ctx)
 }
 
-// probe returns nil if the database answered recently, and otherwise asks it.
-// It is what /readyz reports: the database itself, not the cooldown.
+// probe returns the answer of a check made in the last maxAge, and otherwise
+// asks the database. It is what /readyz reports: the database itself, not the
+// cooldown.
 func (d *databaseCheck) probe(ctx context.Context) error {
 	d.mu.Lock()
-	fresh := d.now().Sub(d.okAt) < d.maxAge
-	d.mu.Unlock()
-	if fresh {
-		return nil
+	if !d.checkedAt.IsZero() && d.now().Sub(d.checkedAt) < d.maxAge {
+		err := d.checkErr
+		d.mu.Unlock()
+		return err
 	}
+	d.mu.Unlock()
 	_, err, _ := d.flight.Do("ping", func() (any, error) {
 		// Not tied to the first caller's ctx: others are waiting on this answer.
 		pingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.timeout)
 		defer cancel()
-		if err := d.ping(pingCtx); err != nil {
-			return nil, err
-		}
+		err := d.ping(pingCtx)
 		d.mu.Lock()
-		d.okAt = d.now()
+		d.checkedAt, d.checkErr = d.now(), err
 		d.mu.Unlock()
-		return nil, nil
+		return nil, err
 	})
 	return err
+}
+
+// paused is 1 while the collector is not fetching, because the database cannot
+// take writes or a batch just failed to save, and 0 otherwise. It is the
+// metric to alert on: a collector that stays paused is not draining its brokers.
+func (d *databaseCheck) paused() float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.checkErr != nil || d.now().Before(d.closedUntil) {
+		return 1
+	}
+	return 0
 }
 
 // watch wraps the batch handler so that the check hears how each batch ended.
@@ -245,11 +264,11 @@ func (d *databaseCheck) batchFailed() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.now()
-	d.okAt = time.Time{}
+	d.checkedAt = time.Time{} // ask the database again before the next fetch
 	if now.Before(d.closedUntil) {
 		return
 	}
-	d.cooldown = min(max(2*d.cooldown, databaseCooldownMin), databaseCooldownMax)
+	d.cooldown = min(max(2*d.cooldown, databaseCooldownFirst), databaseCooldownLongest)
 	d.closedUntil = now.Add(d.cooldown)
 }
 

@@ -106,6 +106,7 @@ type container struct {
 	Name            string                       `yaml:"name"`
 	Image           string                       `yaml:"image"`
 	Args            []string                     `yaml:"args"`
+	Command         []string                     `yaml:"command"`
 	Env             []envVar                     `yaml:"env"`
 	Resources       map[string]map[string]string `yaml:"resources"`
 	SecurityContext map[string]any               `yaml:"securityContext"`
@@ -461,6 +462,41 @@ func TestLongRunningPodsHaveProbes(t *testing.T) {
 // Passwords are made at install, so each render has its own. None of them may
 // appear anywhere except the Secret that holds them, and the URLs may be
 // delivered only through that Secret.
+// The PostgreSQL pod reads its passwords from files of the Secret, so they are
+// not in the environment of a server that runs for months.
+func TestPostgresGetsItsPasswordsAsFilesNotEnvironmentVariables(t *testing.T) {
+	for _, o := range render(t) {
+		if o.Metadata.Name != "telemetry-postgres" || o.Kind != "StatefulSet" {
+			continue
+		}
+		for _, e := range o.pod().Spec.Containers[0].Env {
+			assert.Nil(t, e.ValueFrom["secretKeyRef"], "%s takes a value from a Secret: it would be in the environment", e.Name)
+			if e.Name == "POSTGRES_PASSWORD_FILE" {
+				assert.Equal(t, "/etc/database-secrets/postgres-password", e.Value)
+			} else {
+				assert.NotContains(t, e.Name, "_PASSWORD", "%s: a password in the environment", e.Name)
+			}
+		}
+		for _, who := range []string{"postgres", "migrate", "collector", "gateway", "retention"} {
+			assert.Contains(t, o.raw, "path: "+who+"-password", "the %s password is mounted as a file", who)
+		}
+		return
+	}
+	t.Fatal("no PostgreSQL StatefulSet")
+}
+
+// A Secret made by hand replaces the chart's own, for renders that cannot ask
+// the cluster for the passwords the chart made before.
+func TestAnExistingSecretReplacesTheOneTheChartMakes(t *testing.T) {
+	uses := 0
+	for _, o := range render(t, "database.existingSecret=my-passwords") {
+		assert.NotEqual(t, "Secret", o.Kind, "the chart must not make a Secret of its own")
+		assert.NotContains(t, o.raw, "telemetry-database", "%s %s still names the chart's own Secret", o.Kind, o.Metadata.Name)
+		uses += strings.Count(o.raw, "my-passwords")
+	}
+	assert.GreaterOrEqual(t, uses, 6, "the PostgreSQL pod, the collectors, the gateway and the jobs use the named Secret")
+}
+
 func TestPasswordsAreOnlyInTheSecret(t *testing.T) {
 	objects := render(t)
 	var passwords []string
@@ -553,12 +589,36 @@ func TestStreamerDrainsBeforeStopping(t *testing.T) {
 	}
 }
 
+// A gateway being removed keeps serving during a preStop sleep, while the
+// Service stops sending it requests, and its grace period leaves the time that
+// requests in progress get after the sleep.
+func TestGatewayDrainsBeforeStopping(t *testing.T) {
+	for _, sets := range [][]string{nil, {"gateway.drainSeconds=12"}} {
+		found := false
+		for _, o := range render(t, sets...) {
+			if o.Metadata.Name != "telemetry-gateway" || o.Kind != "Deployment" {
+				continue
+			}
+			found = true
+			spec := o.pod().Spec
+			drain := spec.Containers[0].Lifecycle.PreStop.Sleep.Seconds
+			assert.Positive(t, drain, "%v", sets)
+			assert.Equal(t, drain+25, spec.TerminationGracePeriodSeconds, "%v: the drain plus the 10 s that requests get, with room to spare", sets)
+		}
+		assert.True(t, found)
+	}
+}
+
 // The tables are made by the migrate Job, and a collector must wait for them.
 func TestCollectorWaitsForTheTables(t *testing.T) {
 	for _, o := range render(t) {
 		if o.Metadata.Name == "telemetry-collector" {
 			require.Len(t, o.Spec.Template.Spec.InitContainers, 1)
-			assert.Equal(t, "wait-for-tables", o.Spec.Template.Spec.InitContainers[0].Name)
+			init := o.Spec.Template.Spec.InitContainers[0]
+			assert.Equal(t, "wait-for-tables", init.Name)
+			// Tables that exist are not enough: migration 00002 skips a role that
+			// was not there yet, and a collector without rights would burn attempts.
+			assert.Contains(t, strings.Join(init.Command, " "), "has_table_privilege('telemetry', 'INSERT')")
 		}
 	}
 }

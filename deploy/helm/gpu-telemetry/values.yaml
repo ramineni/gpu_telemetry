@@ -16,6 +16,15 @@ networkPolicy:
   # network plugin that enforces NetworkPolicy.
   enabled: true
 
+database:
+  # The name of a Secret that you made, instead of the one the chart makes. It
+  # needs the keys postgres-password, migrate-password, collector-password,
+  # gateway-password and retention-password, and migrate-url, collector-url,
+  # gateway-url and retention-url (postgres://telemetry_<role>:<password>@<release>-postgres:5432/telemetry).
+  # Use it where the chart cannot ask the cluster for the passwords it made
+  # before, such as "helm template" or a GitOps tool.
+  existingSecret: ""
+
 postgres:
   # Used by the PostgreSQL pod and by the pod that waits for the tables.
   image: postgres:17-alpine
@@ -63,6 +72,11 @@ gateway:
   replicas: 2
   databaseConns: 10
   queryTimeout: 5s
+  maxRequests: 32       # requests worked on at once; more get 503 at once (bounds memory)
+  # A gateway being removed keeps serving for this long before it is told to
+  # stop, while the Service and load balancers stop sending it requests. The
+  # pod's grace period is this plus 25 s (the 10 s that requests in progress get).
+  drainSeconds: 5
   resources:
     requests: { cpu: 100m, memory: 64Mi }
     limits: { memory: 256Mi }

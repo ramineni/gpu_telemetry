@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -63,7 +64,9 @@ func TestParseConfigErrors(t *testing.T) {
 	assert.ErrorIs(t, err, flag.ErrHelp)
 }
 
-func TestDatabaseCheckTrustsASuccessBrieflyButNeverAFailure(t *testing.T) {
+// Every broker loop asks, once a second each, while the database is down; one
+// check a second must be enough. An answer, good or bad, is reused for maxAge.
+func TestDatabaseCheckReusesAnAnswerBrieflyThenAsksAgain(t *testing.T) {
 	var calls atomic.Int32
 	var failing atomic.Bool
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -75,19 +78,25 @@ func TestDatabaseCheckTrustsASuccessBrieflyButNeverAFailure(t *testing.T) {
 		return nil
 	}, time.Second, time.Second)
 	d.now = func() time.Time { return now }
+	ctx := context.Background()
 
-	require.NoError(t, d.check(context.Background()))
-	require.NoError(t, d.check(context.Background()))
-	assert.EqualValues(t, 1, calls.Load(), "the second call reuses the answer")
+	require.NoError(t, d.check(ctx))
+	require.NoError(t, d.check(ctx))
+	assert.EqualValues(t, 1, calls.Load(), "the second call reuses the success")
 
 	now = now.Add(2 * time.Second)
 	failing.Store(true)
-	require.Error(t, d.check(context.Background()), "an old success is not trusted")
-	require.Error(t, d.check(context.Background()))
-	assert.EqualValues(t, 3, calls.Load(), "a failure is asked again every time, so recovery is noticed at once")
+	require.Error(t, d.check(ctx), "an old success is not trusted")
+	require.Error(t, d.check(ctx))
+	require.Error(t, d.check(ctx))
+	assert.EqualValues(t, 2, calls.Load(), "the failure is reused too, so loops do not each ping the database")
+	assert.EqualValues(t, 1, d.paused(), "a failed check is reported as paused")
 
+	now = now.Add(time.Second)
 	failing.Store(false)
-	require.NoError(t, d.check(context.Background()))
+	require.NoError(t, d.check(ctx), "recovery is noticed within maxAge")
+	assert.EqualValues(t, 3, calls.Load())
+	assert.EqualValues(t, 0, d.paused())
 }
 
 // Some failures leave the database answering (a full disk, a missing grant),
@@ -103,21 +112,21 @@ func TestDatabaseCheckClosesAfterAFailedBatchAndBacksOff(t *testing.T) {
 	d.batchFailed()
 	require.Error(t, d.check(ctx), "the database answers, but a batch just failed")
 	require.NoError(t, d.probe(ctx), "readiness reports the database, not the cooldown")
-	now = now.Add(databaseCooldownMin)
+	now = now.Add(databaseCooldownFirst)
 	require.NoError(t, d.check(ctx), "the first cooldown is short")
 
 	d.batchFailed()
 	d.batchFailed() // a second batch in flight at the same time counts once
-	now = now.Add(databaseCooldownMin)
+	now = now.Add(databaseCooldownFirst)
 	require.Error(t, d.check(ctx), "the second cooldown is twice as long")
-	now = now.Add(databaseCooldownMin)
+	now = now.Add(databaseCooldownFirst)
 	require.NoError(t, d.check(ctx))
 
 	for range 10 {
-		now = now.Add(databaseCooldownMax)
+		now = now.Add(databaseCooldownLongest)
 		d.batchFailed()
 	}
-	now = now.Add(databaseCooldownMax - time.Second)
+	now = now.Add(databaseCooldownLongest - time.Second)
 	require.Error(t, d.check(ctx))
 	now = now.Add(time.Second)
 	require.NoError(t, d.check(ctx), "the cooldown never exceeds its maximum")
@@ -126,8 +135,37 @@ func TestDatabaseCheckClosesAfterAFailedBatchAndBacksOff(t *testing.T) {
 	d.batchSucceeded()
 	require.NoError(t, d.check(ctx), "a batch that saves reopens the gate")
 	d.batchFailed()
-	now = now.Add(databaseCooldownMin)
+	now = now.Add(databaseCooldownFirst)
 	require.NoError(t, d.check(ctx), "and the next cooldown starts short again")
+}
+
+// The metric to alert on: a collector that stays paused is not draining its brokers.
+func TestDatabaseCheckReportsWhenFetchingIsPaused(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var failing atomic.Bool
+	d := newDatabaseCheck(func(context.Context) error {
+		if failing.Load() {
+			return errors.New("database is read-only")
+		}
+		return nil
+	}, time.Second, 0)
+	d.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	require.NoError(t, d.check(ctx))
+	assert.Zero(t, d.paused(), "the database takes writes")
+
+	failing.Store(true)
+	require.Error(t, d.check(ctx))
+	assert.EqualValues(t, 1, d.paused(), "the database cannot take writes")
+	failing.Store(false)
+	require.NoError(t, d.check(ctx))
+	assert.Zero(t, d.paused(), "and recovers at once")
+
+	d.batchFailed()
+	assert.EqualValues(t, 1, d.paused(), "the database answers, but a batch just failed to save")
+	now = now.Add(databaseCooldownFirst)
+	assert.Zero(t, d.paused(), "the cooldown is over")
 }
 
 func TestDatabaseCheckWatchReportsEachBatchResult(t *testing.T) {
@@ -145,18 +183,20 @@ func TestDatabaseCheckWatchReportsEachBatchResult(t *testing.T) {
 }
 
 func TestDatabaseCheckSharesOneCheckBetweenConcurrentCallers(t *testing.T) {
-	var calls atomic.Int32
-	release := make(chan struct{})
-	d := newDatabaseCheck(func(context.Context) error { calls.Add(1); <-release; return nil }, time.Second, 0)
-	var wg sync.WaitGroup
-	for range 10 {
-		wg.Go(func() { assert.NoError(t, d.check(context.Background())) })
-	}
-	require.Eventually(t, func() bool { return calls.Load() >= 1 }, time.Second, time.Millisecond)
-	time.Sleep(50 * time.Millisecond) // let the other callers join the first
-	close(release)
-	wg.Wait()
-	assert.Less(t, calls.Load(), int32(10), "ten callers must not make ten checks")
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		d := newDatabaseCheck(func(context.Context) error { calls.Add(1); <-release; return nil }, time.Second, 0)
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() { assert.NoError(t, d.check(context.Background())) })
+		}
+		synctest.Wait() // all ten are now waiting: one in the check, nine on its answer
+		assert.EqualValues(t, 1, calls.Load(), "ten callers must make one check")
+		close(release)
+		wg.Wait()
+		assert.EqualValues(t, 1, calls.Load())
+	})
 }
 
 func TestDatabaseCheckGivesUpAfterItsTimeout(t *testing.T) {

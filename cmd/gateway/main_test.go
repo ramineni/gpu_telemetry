@@ -27,6 +27,7 @@ func TestParseConfigDefaults(t *testing.T) {
 	assert.Equal(t, ":9100", c.AdminAddr)
 	assert.Equal(t, 10, c.DatabaseConns)
 	assert.Equal(t, 5*time.Second, c.QueryTimeout)
+	assert.Equal(t, 32, c.MaxRequests)
 }
 
 func TestParseConfigTakesTheDatabaseURLFromTheEnvironment(t *testing.T) {
@@ -44,6 +45,7 @@ func TestParseConfigErrors(t *testing.T) {
 		"zero conns":    append([]string{"-database-conns", "0"}, ok...),
 		"zero timeout":  append([]string{"-query-timeout", "0s"}, ok...),
 		"zero grace":    append([]string{"-shutdown-grace", "0s"}, ok...),
+		"zero requests": append([]string{"-max-requests", "0"}, ok...),
 		"unknown flag":  append([]string{"-nope"}, ok...),
 		"bad duration":  append([]string{"-query-timeout", "soon"}, ok...),
 		"help is shown": {"-h"},

@@ -27,11 +27,13 @@ func NewCollector(q *Queue, main, dead interface{ Stats() wal.Stats }) *Collecto
 			"pending":         desc("pending_messages", "Messages stored and not yet acknowledged."),
 			"leased":          desc("leased_messages", "Messages currently held by a collector."),
 			"redelivery":      desc("redelivery_messages", "Expired messages waiting to be handed out again."),
+			"waiting":         desc("waiting_fetches", "Fetch calls waiting for a message. Many means collectors are idle, which is healthy; none while messages are pending means collectors are busy or not fetching."),
 			"quarantined":     desc("quarantined_messages", "Unreadable messages that are skipped but kept on disk."),
 			"disk_bytes":      desc("disk_bytes", "Disk space used by the main log."),
 			"segments":        desc("segments", "Segment files in the main log."),
 			"dead_disk_bytes": desc("dead_letter_disk_bytes", "Disk space used by the dead-letter log."),
 			"dead_pending":    desc("dead_letter_messages", "Messages in the dead-letter log."),
+			"recovered_bytes": desc("recovered_dropped_bytes", "Damaged bytes cut from the end of a log when the broker started (main and dead-letter log). Above zero means a crash interrupted a write."),
 		},
 		counters: map[string]*prometheus.Desc{
 			"published":    desc("published_messages_total", "Messages stored."),
@@ -41,7 +43,9 @@ func NewCollector(q *Queue, main, dead interface{ Stats() wal.Stats }) *Collecto
 			"expired":      desc("expired_leases_total", "Leases that ended without an acknowledgement."),
 			"dead":         desc("dead_lettered_messages_total", "Messages moved to the dead-letter log after too many attempts."),
 			"dead_dropped": desc("dead_letter_dropped_messages_total", "Messages dropped because the dead-letter log was full."),
+			"lost":         desc("lost_messages_total", "Unreadable messages dropped because more were already being kept on disk."),
 			"busy":         desc("busy_rejections_total", "Publishes turned away because too many were in flight."),
+			"checkpoint":   desc("checkpoint_failures_total", "Failed saves of acknowledgements (main and dead-letter log). A crash then redelivers everything acknowledged since the last save that worked."),
 		},
 	}
 }
@@ -68,11 +72,13 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	gauge("pending", float64(s.Pending))
 	gauge("leased", float64(s.Leased))
 	gauge("redelivery", float64(s.Redelivery))
+	gauge("waiting", float64(s.Waiting))
 	gauge("quarantined", float64(s.Quarantined))
 	gauge("disk_bytes", float64(m.Bytes))
 	gauge("segments", float64(m.Segments))
 	gauge("dead_disk_bytes", float64(d.Bytes))
 	gauge("dead_pending", float64(d.Pending))
+	gauge("recovered_bytes", float64(m.RecoveredDroppedBytes+d.RecoveredDroppedBytes))
 	counter("published", s.Published)
 	counter("delivered", s.Delivered)
 	counter("redelivered", s.Redelivered)
@@ -81,4 +87,6 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	counter("dead", s.DeadLettered)
 	counter("dead_dropped", s.DeadLetterDropped)
 	counter("busy", s.BusyRejections)
+	counter("lost", s.Lost)
+	counter("checkpoint", m.CheckpointFailures+d.CheckpointFailures)
 }

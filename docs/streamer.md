@@ -39,11 +39,13 @@ The ID of a message is `<gpu_uuid>/<metric_name>/<time in microseconds>`. It is 
 | DNS does not list this streamer yet | It counts itself in and sends its share. A pod that has just started appears in DNS after a delay. |
 | A streamer is removed (scale down, rolling update) | It keeps sending its GPUs during a 40 s drain (preStop sleep) while the others see it gone, then stops. No GPU goes unsent ([below](#no-gaps-during-planned-scaling)). |
 | Shutdown (SIGTERM) | The pass stops. The batch in flight is not counted as dropped. Nothing is kept on disk, so there is nothing to save. |
-| The recording is wrong | The streamer refuses to start and names the line. The file is part of the image, so this is a mistake in the build. |
+| The recording is wrong | The streamer refuses to start and names the line. The file is part of the image, so this is a mistake in the build. "Wrong" includes anything the collector would reject: an empty hostname, model or device, text over 256 bytes or with a NUL byte, a value that is not a finite number, a GPU index over 32767, or a message ID over 256 bytes. The streamer and the collector apply the same rules (`internal/readingrules`), so a recording that starts is one the collector accepts. |
 
 **Why drop and not queue up.** The data is live. A streamer that was blocked for a minute would send a minute of old readings later, on top of the new ones. Dropping keeps the database current. It matches the choice of availability and latency over completeness in `design.md`.
 
 **During a change in the number of streamers** no GPU is skipped, but for about a minute some are sent by two streamers, because streamers see the new list at different times ([below](#no-gaps-during-planned-scaling)).
+
+**Addresses.** On a dual-stack cluster the headless Service lists each pod twice, once per address family. The streamer counts one address per pod: the IPv4 ones if there are any, otherwise all of them. IPv4 must therefore be the primary family of the pods, since a streamer's identity is its pod IP.
 
 **Readiness.** A streamer is ready as soon as the recording is loaded, not when it appears in the peer list. The headless Service lists only ready pods, so a streamer that waited for the list would never get into it.
 

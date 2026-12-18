@@ -156,14 +156,30 @@ func (s *segment) recordSize(i int) int64 {
 	return s.size - int64(s.positions[i])
 }
 
-// read returns the payload of record i after checking it.
-func (s *segment) read(i int) ([]byte, error) {
-	buf := make([]byte, s.recordSize(i))
-	if _, err := s.f.ReadAt(buf, int64(s.positions[i])); err != nil {
-		return nil, fmt.Errorf("read %s: %w", s.path, err)
+// location is where one record is on disk. Taking it needs the Log's lock, but
+// reading from it does not: it holds its own copy of everything it needs, and
+// the bytes it points to never change while the segment is in the log.
+type location struct {
+	f      file
+	path   string
+	offset uint64
+	pos    int64
+	size   int64
+}
+
+// locate returns where record i is.
+func (s *segment) locate(i int) location {
+	return location{f: s.f, path: s.path, offset: s.base + uint64(i), pos: int64(s.positions[i]), size: s.recordSize(i)}
+}
+
+// read returns the payload of the record after checking it.
+func (loc location) read() ([]byte, error) {
+	buf := make([]byte, loc.size)
+	if _, err := loc.f.ReadAt(buf, loc.pos); err != nil {
+		return nil, fmt.Errorf("read %s: %w", loc.path, err)
 	}
-	if err := verify(buf[:headerSize], buf[headerSize:], s.base+uint64(i)); err != nil {
-		return nil, fmt.Errorf("%w: %s record %d", ErrCorrupt, s.path, i)
+	if err := verify(buf[:headerSize], buf[headerSize:], loc.offset); err != nil {
+		return nil, fmt.Errorf("%w: %s offset %d", ErrCorrupt, loc.path, loc.offset)
 	}
 	return buf[headerSize:], nil
 }

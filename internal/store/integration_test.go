@@ -411,3 +411,40 @@ func TestAccessRolesGetOnlyTheRightsTheyNeed(t *testing.T) {
 		})
 	}
 }
+
+// The collector fetches only while this passes, so it has to notice what a
+// bare "can I connect" does not: a user without the rights SaveReadings needs.
+// The rights are the ones migration 00002 gives each role; the test connects as
+// each of them.
+func TestCheckWritableSeesMissingRights(t *testing.T) {
+	d := storetest.New(t)
+	ctx := context.Background()
+	require.NoError(t, d.CheckWritable(ctx), "the owner can write")
+
+	for _, tc := range []struct {
+		role    string
+		wantErr string // part of the error, or "" for none
+	}{
+		{"telemetry_collector", ""},
+		{"telemetry_gateway", "may not write"},
+		{"telemetry_retention", "may not write"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			db, err := store.Open(ctx, store.Options{URL: d.URL + "&options=-c%20role%3D" + tc.role, MaxConns: 1})
+			require.NoError(t, err)
+			defer db.Close()
+			err = db.CheckWritable(ctx)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+
+	ro, err := store.Open(ctx, store.Options{URL: d.URL, MaxConns: 1, ReadOnly: true})
+	require.NoError(t, err)
+	defer ro.Close()
+	assert.ErrorContains(t, ro.CheckWritable(ctx), "read-only")
+}

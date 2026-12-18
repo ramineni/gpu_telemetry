@@ -25,6 +25,7 @@ type Config struct {
 	MaxInflight     int
 	MaxAttempts     int
 	MaxFetchWait    time.Duration
+	MaxQuarantined  int
 	ShutdownTimeout time.Duration
 	LogLevel        string
 	LogFormat       string
@@ -49,6 +50,7 @@ func parseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.IntVar(&c.MaxInflight, "max-inflight-publishes", 64, "most Publish calls handled at once; more are answered RESOURCE_EXHAUSTED")
 	fs.IntVar(&c.MaxAttempts, "max-attempts", 10, "deliveries before a message moves to the dead-letter log")
 	fs.DurationVar(&c.MaxFetchWait, "max-fetch-wait", 20*time.Second, "longest a Fetch may wait for messages")
+	fs.IntVar(&c.MaxQuarantined, "max-quarantined", 16, "unreadable messages kept on disk for inspection; each pins a segment, and beyond this they are dropped and counted")
 	fs.DurationVar(&c.ShutdownTimeout, "shutdown-timeout", 25*time.Second, "how long to wait for requests to finish on shutdown")
 	fs.StringVar(&c.LogLevel, "log-level", "info", "debug, info, warn or error")
 	fs.StringVar(&c.LogFormat, "log-format", "json", "json or text")
@@ -69,8 +71,8 @@ func (c Config) validate() error {
 		return fmt.Errorf("dead-max-bytes must be at least %d", 2*deadSegmentBytes)
 	case c.LeaseTTL <= 0 || c.MaxFetchWait <= 0 || c.ShutdownTimeout <= 0:
 		return errors.New("lease-ttl, max-fetch-wait and shutdown-timeout must be positive")
-	case c.MaxLeased <= 0 || c.MaxAttempts <= 0 || c.MaxInflight <= 0:
-		return errors.New("max-leased, max-attempts and max-inflight-publishes must be positive")
+	case c.MaxLeased <= 0 || c.MaxAttempts <= 0 || c.MaxInflight <= 0 || c.MaxQuarantined <= 0:
+		return errors.New("max-leased, max-attempts, max-inflight-publishes and max-quarantined must be positive")
 	}
 	return nil
 }

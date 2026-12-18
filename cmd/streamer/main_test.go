@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -192,13 +193,26 @@ func TestAloneAStreamerSendsTheWholeRecordingAndStopsCleanly(t *testing.T) {
 
 func TestTwoStreamersSplitTheRecordingBetweenThem(t *testing.T) {
 	broker, addr := startBrokerStub(t)
+	var admins []string
 	for _, self := range []string{"10.244.0.1", "10.244.0.2"} {
 		cfg := baseConfig(t, addr)
 		cfg.SelfID, cfg.PeerAddrs = self, []string{"10.244.0.1", "10.244.0.2"}
-		start(t, cfg)
+		admin, _ := start(t, cfg)
+		admins = append(admins, admin)
 	}
-	require.Eventually(t, func() bool { return broker.count() >= 2470 }, 10*time.Second, 10*time.Millisecond)
-	time.Sleep(200 * time.Millisecond) // a duplicate would show up now
+	// Both streamers have finished their first pass, so anything that either
+	// would send twice has been sent: no waiting for a duplicate that may not come.
+	for _, admin := range admins {
+		require.Eventually(t, func() bool {
+			resp, err := http.Get("http://" + admin + "/metrics")
+			if err != nil {
+				return false
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, _ := io.ReadAll(resp.Body)
+			return strings.Contains(string(body), "streamer_pass_duration_seconds_count 1")
+		}, 10*time.Second, 10*time.Millisecond, "the first pass of %s", admin)
+	}
 	assert.Equal(t, 2470, broker.count(), "together they send each reading once")
 	for id, n := range broker.ids {
 		assert.Equal(t, 1, n, id)

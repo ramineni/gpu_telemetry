@@ -245,12 +245,12 @@ paths:
               - "2025-07-18T20:42:00Z"
             format: date-time
             type: string
-        - description: Latest reading to return, inclusive (RFC 3339). Without it, readings up to now.
+        - description: Latest reading to return, inclusive (RFC 3339). Without it there is no upper limit, so readings stamped ahead of the gateway clock (the collector accepts up to an hour ahead) are returned too.
           explode: false
           in: query
           name: end_time
           schema:
-            description: Latest reading to return, inclusive (RFC 3339). Without it, readings up to now.
+            description: Latest reading to return, inclusive (RFC 3339). Without it there is no upper limit, so readings stamped ahead of the gateway clock (the collector accepts up to an hour ahead) are returned too.
             examples:
               - "2025-07-18T20:43:00Z"
             format: date-time

@@ -126,9 +126,13 @@ func (c *CollectorClient) Run(ctx context.Context, h Handler) error
 
 ## 5. Broker process
 
-- **Shutdown (SIGTERM):** reject new publishes, end waiting fetches, finish the current flush, save the checkpoint, close.
+- **Shutdown (SIGTERM):** stop being ready, reject new publishes, end waiting fetches, let running requests finish, then finish the current flush, save the checkpoint, close. **`Ack` is still accepted** while requests finish: a collector that saved a batch just before shutdown must be able to say so, or the batch is saved again after the restart.
+- **Startup:** the admin port (`/healthz`, `/readyz`, `/metrics`) starts **before** the logs are opened. Opening a log reads and checks every segment, which can take longer than the chart's liveness probe allows on a full log and a slow volume; with the admin port down, Kubernetes would kill the pod in the middle of recovery and it would never finish.
+- **Memory:** a Publish is refused with `RESOURCE_EXHAUSTED` when its headers arrive if `-max-inflight-publishes` (64) are already running. gRPC reads and decodes a whole request (up to 4 MiB) before the queue sees it, so a limit inside the queue alone would not bound that memory.
 - **Readiness:** not ready only while recovering, shutting down or after a disk failure. A **full** broker stays ready; otherwise it would leave DNS, collectors could not find it, and it would never drain.
 - **Metrics:** backlog, leased count, age of the oldest message, disk use, flush time, and publish / ack / redelivery counts.
+  The ones to alert on, besides the backlog (`mq_broker_pending_messages`) and disk use: `mq_broker_dead_lettered_messages_total` and `mq_broker_dead_letter_dropped_messages_total` (messages that gave up, and ones lost because the dead-letter log was full), `mq_broker_lost_messages_total` and `mq_broker_quarantined_messages` (unreadable messages), `mq_broker_checkpoint_failures_total` (acknowledgements that could not be saved, so a crash would redeliver them), `mq_broker_recovered_dropped_bytes` (a crash interrupted a write; above zero after a start), and `mq_broker_waiting_fetches` (idle collectors).
+- **Exit:** a failed message log or dead-letter log also makes the broker exit, so that the restart recovers it.
 - **Logs:** structured JSON (`slog`), never one line per message.
 
 | Setting | Default |

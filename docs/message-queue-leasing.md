@@ -1,6 +1,6 @@
-# Leasing (`broker.Queue`): design for review
+# Leasing (`broker.Queue`)
 
-Nothing here is implemented yet. This is the design for milestone 2, written so you can review the flow before any code.
+How the broker hands messages to collectors and takes them back. This was the design for milestone 2 and `broker.Queue` implements it; where the code differs from the first plan, this page says what the code does.
 
 ## What leasing does
 
@@ -164,7 +164,7 @@ If the broker's disk was wiped, the log has a new ID, so an old `Ack` is refused
 | A message is acknowledged while `Fetch` is reading it | The read returns not found and that message is left out of the response |
 | A message fails its checksum on read | Logged and counted in a metric, then skipped so the rest keep flowing. It stays on disk, so its segment is not deleted. Needs your decision, see below |
 | Collector disconnects mid-`Fetch` | The request's context ends, the wait stops, and any messages already leased expire normally |
-| Broker shuts down | Waiting fetches return `UNAVAILABLE`, then the log is closed |
+| Broker shuts down | Waiting fetches and new publishes return `UNAVAILABLE`. `Ack` is still accepted until running requests have finished, then the log is closed |
 
 ## How the queue wakes waiting fetches
 
@@ -294,12 +294,13 @@ sequenceDiagram
 - **Where it goes:** a second disk log (the same `wal` package) in a `dead/` folder beside the main one, with its own limit of 64 MiB. Operators can inspect or replay it by hand. It never delivers to collectors.
 - **If it is full:** the message is dropped, an error is logged and a metric is counted. Letting the dead-letter log block the main queue would be worse.
 - **Batched:** messages that give up together are written in chunks of up to 1 MiB, one fsync per chunk, not one per message, so a large backlog giving up at once does not hold a `Fetch` call for minutes.
+- **Unreadable messages** (a damaged record, or one that cannot be written to the dead-letter log) are **quarantined**: skipped and kept on disk for an operator, up to `-max-quarantined` (16) of them, because each pins its segment. Beyond that an unreadable message is acknowledged, which lets its segment go, and counted in `mq_broker_lost_messages_total`.
 - **Visible:** metrics count dead-lettered messages and the log's size. A warning is logged for each chunk.
 - **Different from messages the collector rejects:** the collector logs, counts and acknowledges a message it cannot use, so it never reaches this log. The broker's log holds messages that never got acknowledged, for whatever reason.
 
 **Risk to watch: a database outage must not cause dead-lettering.** If the database is down, a collector that keeps fetching would let leases expire, and every message would reach 10 attempts in about 5 minutes (10 leases of 30 s). That would throw away the buffering the queue exists for. The plan is:
 
-1. The collector stops fetching while the database cannot take writes, so no leases are taken during an outage. It checks that the database is reachable and not read-only (`SHOW transaction_read_only`), and after a batch fails to save it also stays closed for 1 s, doubling to 30 s with each further failure. The cooldown covers failures that the check cannot see, such as a full disk or a missing grant: ten attempts then take minutes, which is time to notice `collector_save_errors_total`.
+1. The collector stops fetching while the database cannot take writes, so no leases are taken during an outage. It checks that the database is reachable, not read-only, and that the tables exist and its user may write to them (one query: `transaction_read_only` and `has_table_privilege`), and remembers the answer, a failure too, for 1 s, so that the loops of several brokers do not each ping a database that is down. After a batch fails to save it also stays closed for 1 s, doubling to 30 s with each further failure. The cooldown covers failures that the check cannot see, such as a full disk or a schema mismatch: ten attempts then take minutes, which is time to notice `collector_save_errors_total`. The gauge `collector_fetching_paused` is 1 while the collector is not fetching for either reason, and is the one to alert on.
 2. Messages already fetched when the outage starts each use one attempt, which the 10-attempt limit tolerates.
 3. A `Release` call, which would return messages to the queue without using an attempt, is not included. It is listed under Future Goals, and the API stays at three calls.
 

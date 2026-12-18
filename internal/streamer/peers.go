@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+
+	"gputelemetry/internal/mq/client"
 )
 
 // PeerFinder reports the IDs of the streamers that are running now, this one
@@ -51,7 +53,7 @@ func (d *dnsPeers) Peers(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("look up %s: %w", d.host, err)
 	}
-	return sortedIDs(addrs), nil
+	return sortedIDs(client.PreferIPv4(addrs)), nil
 }
 
 // sortedIDs returns the IDs normalised, in order and without repeats, so that

@@ -36,11 +36,30 @@ type dnsResolver struct {
 	lookup     func(ctx context.Context, host string) ([]string, error)
 }
 
+// PreferIPv4 returns the IPv4 addresses of ips if there are any, and ips
+// unchanged otherwise. On a dual-stack cluster a headless Service lists every
+// pod twice, once for each address family, and a client would count each pod
+// as two (two connections to a broker, two entries in the list of streamers).
+// A cluster with IPv6 only has no IPv4 addresses, and keeps all of them.
+func PreferIPv4(ips []string) []string {
+	v4 := make([]string, 0, len(ips))
+	for _, s := range ips {
+		if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+			v4 = append(v4, s)
+		}
+	}
+	if len(v4) == 0 {
+		return ips
+	}
+	return v4
+}
+
 func (d *dnsResolver) Addresses(ctx context.Context) ([]string, error) {
 	ips, err := d.lookup(ctx, d.host)
 	if err != nil {
 		return nil, fmt.Errorf("look up %s: %w", d.host, err)
 	}
+	ips = PreferIPv4(ips)
 	addrs := make([]string, 0, len(ips))
 	for _, ip := range ips {
 		addrs = append(addrs, net.JoinHostPort(ip, d.port))

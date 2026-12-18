@@ -2,13 +2,12 @@ package collector
 
 import (
 	"fmt"
-	"math"
-	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"gputelemetry/internal/mq/client"
+	"gputelemetry/internal/readingrules"
 	"gputelemetry/internal/store"
 	telemetryv1 "gputelemetry/proto/telemetry/v1"
 )
@@ -16,12 +15,12 @@ import (
 // Why a message was rejected. These are also the values of the "reason" label
 // on collector_messages_rejected_total, so they stay few and stable.
 const (
-	reasonUnreadable   = "unreadable"    // the payload is not a Reading
-	reasonMissingField = "missing_field" // a field the database needs is empty
-	reasonBadValue     = "bad_value"     // the value is NaN or infinite
-	reasonBadTimestamp = "bad_timestamp" // the time is missing or too far ahead
-	reasonBadText      = "bad_text"      // text the database cannot store
-	reasonRefused      = "db_refused"    // the database refused this reading on its own
+	reasonUnreadable   = "unreadable"                    // the payload is not a Reading
+	reasonMissingField = readingrules.ReasonMissingField // a field the database needs is empty
+	reasonBadValue     = readingrules.ReasonBadValue     // the value is NaN or infinite
+	reasonBadTimestamp = "bad_timestamp"                 // the time is missing or too far ahead
+	reasonBadText      = readingrules.ReasonBadText      // text the database cannot store
+	reasonRefused      = "db_refused"                    // the database refused this reading on its own
 )
 
 // Limits on what is accepted. They keep one broken streamer from filling the
@@ -31,8 +30,6 @@ const (
 	// be. A larger gap means a wrong clock, and such a reading would not
 	// expire when it should.
 	maxFutureSkew = time.Hour
-	// maxTextBytes is the longest accepted text field, such as a hostname.
-	maxTextBytes = 256
 )
 
 // rejection says why a message cannot be saved. Retrying cannot help, because
@@ -58,19 +55,8 @@ func readingFromMessage(d client.Delivery, now time.Time) (store.GPU, store.Read
 		return store.GPU{}, store.Reading{}, reject(reasonUnreadable, "not a telemetry reading: %v", err)
 	}
 
-	for _, f := range []struct{ name, value string }{
-		{"gpu_uuid", m.GpuUuid}, {"metric_name", m.MetricName}, {"hostname", m.Hostname},
-		{"model_name", m.ModelName}, {"device", m.Device},
-	} {
-		if f.value == "" {
-			return store.GPU{}, store.Reading{}, reject(reasonMissingField, "%s is empty", f.name)
-		}
-	}
-	if m.GpuIndex > math.MaxInt16 {
-		return store.GPU{}, store.Reading{}, reject(reasonBadValue, "gpu_index %d is out of range", m.GpuIndex)
-	}
-	if math.IsNaN(m.Value) || math.IsInf(m.Value, 0) {
-		return store.GPU{}, store.Reading{}, reject(reasonBadValue, "value is %v", m.Value)
+	if f := readingrules.Check(&m); f != nil {
+		return store.GPU{}, store.Reading{}, &rejection{reason: f.Reason, detail: f.Detail}
 	}
 	if m.Timestamp == nil || !m.Timestamp.IsValid() {
 		return store.GPU{}, store.Reading{}, reject(reasonBadTimestamp, "timestamp is missing or invalid")
@@ -78,18 +64,6 @@ func readingFromMessage(d client.Delivery, now time.Time) (store.GPU, store.Read
 	ts := m.Timestamp.AsTime().Truncate(time.Microsecond) // the database keeps microseconds
 	if ts.After(now.Add(maxFutureSkew)) {
 		return store.GPU{}, store.Reading{}, reject(reasonBadTimestamp, "timestamp %s is more than %s ahead", ts.Format(time.RFC3339), maxFutureSkew)
-	}
-	for _, f := range []struct{ name, value string }{
-		{"gpu_uuid", m.GpuUuid}, {"metric_name", m.MetricName}, {"hostname", m.Hostname}, {"model_name", m.ModelName},
-		{"device", m.Device}, {"driver_version", m.DriverVersion}, {"namespace", m.Namespace}, {"pod", m.Pod}, {"container", m.Container},
-	} {
-		if len(f.value) > maxTextBytes {
-			return store.GPU{}, store.Reading{}, reject(reasonBadText, "%s is %d bytes, the limit is %d", f.name, len(f.value), maxTextBytes)
-		}
-		// PostgreSQL refuses a NUL byte in text.
-		if strings.IndexByte(f.value, 0) >= 0 {
-			return store.GPU{}, store.Reading{}, reject(reasonBadText, "%s contains a NUL byte", f.name)
-		}
 	}
 
 	gpu := store.GPU{

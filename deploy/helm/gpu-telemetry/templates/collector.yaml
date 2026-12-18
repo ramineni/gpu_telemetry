@@ -26,7 +26,10 @@ spec:
       initContainers:
         # A fetched message that cannot be saved counts as one delivery, and a
         # broker gives up on a message after ten. Collectors must therefore not
-        # start before the tables exist, or an install would use them up.
+        # start before the tables exist and the collector's database user may
+        # write to them (migration 00002 grants that, and skips a role that did
+        # not exist yet), or an install would use the attempts up. The query
+        # divides by zero, which makes psql fail, unless every right is there.
         - name: wait-for-tables
           image: {{ .Values.postgres.image }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -34,8 +37,8 @@ spec:
             - sh
             - -c
             - |
-              until psql "$DATABASE_URL" -qtAc 'SELECT 1 FROM telemetry LIMIT 0' >/dev/null 2>&1; do
-                echo "waiting for the telemetry tables"; sleep 2
+              until psql "$DATABASE_URL" -qtAc "SELECT 1 / (has_table_privilege('gpus', 'INSERT') AND has_table_privilege('gpus', 'UPDATE') AND has_table_privilege('telemetry', 'INSERT'))::int" >/dev/null 2>&1; do
+                echo "waiting for the telemetry tables and the collector's rights on them"; sleep 2
               done
           env:
             - name: DATABASE_URL

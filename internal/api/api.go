@@ -47,7 +47,10 @@ type Options struct {
 	// QueryTimeout bounds the database work of one request; default
 	// DefaultQueryTimeout. A request that runs out of time gets 503.
 	QueryTimeout time.Duration
-	Logger       *slog.Logger
+	// MaxRequests is how many requests are worked on at once; the others get
+	// 503 at once. Default DefaultMaxRequests.
+	MaxRequests int
+	Logger      *slog.Logger
 	// Metrics may be nil.
 	Metrics *Metrics
 }
@@ -68,6 +71,9 @@ func New(opts Options) *API {
 	if a.timeout <= 0 {
 		a.timeout = DefaultQueryTimeout
 	}
+	if opts.MaxRequests <= 0 {
+		opts.MaxRequests = DefaultMaxRequests
+	}
 	if a.log == nil {
 		a.log = slog.New(slog.DiscardHandler)
 	}
@@ -85,7 +91,7 @@ func New(opts Options) *API {
 	a.register(h)
 	a.spec = h.OpenAPI()
 	withoutResponse(a.spec, "422") // refused requests get 400 (see reportBadInputAs400)
-	a.handler = a.metrics.instrument(a.log, mux)
+	a.handler = a.metrics.limit(opts.MaxRequests, a.metrics.instrument(a.log, mux))
 	return a
 }
 

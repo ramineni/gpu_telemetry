@@ -87,6 +87,7 @@ func (l *Log) checkpoint() error {
 
 	if err := writeFileAtomic(l.checkpointPath(), encodeCheckpoint(l.id, segs)); err != nil {
 		l.dirty.Store(true) // try again next time
+		l.ckptFailures.Add(1)
 		return err
 	}
 	return nil
