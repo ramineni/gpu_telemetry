@@ -1,11 +1,11 @@
 # GPU Telemetry Pipeline: conventions
 
-Read `design.md` first, then the document for the area you touch (`docs/message-queue.md`, `docs/database.md`). These rules apply to every change in this repository.
+Read `docs/design.md` first, then the document for the area you touch (`docs/message-queue.md`, `docs/database.md`). These rules apply to every change in this repository.
 
 ## Working process
 
 - **One milestone at a time.** Build it, test it, leave it **uncommitted**, summarise it, and wait for review. Commit only after approval.
-- **Design before risky code.** If a choice is not already in `design.md` or `docs/`, write it down for review first.
+- **Design before risky code.** If a choice is not already in `docs/design.md` or `docs/`, write it down for review first.
 - **Record AI use.** Add each user prompt, verbatim, and where the AI fell short, to `docs/AI_USAGE.md`.
 - **Don't install software** (Docker, kind, Helm, PostgreSQL) without asking.
 

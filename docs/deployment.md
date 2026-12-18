@@ -106,6 +106,8 @@ Broker volumes are made writable for the image's user by `fsGroup: 65532`, and P
 
 ## Local cluster
 
+A step-by-step guide with manual tests: [TESTING.md](../TESTING.md).
+
 ```
 make kind-up      # a three-node cluster named gpu-telemetry (needs a running Docker, for example Colima)
 make deploy       # builds the images, loads them into the cluster, installs the chart, waits until ready

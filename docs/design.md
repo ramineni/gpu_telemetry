@@ -1,15 +1,5 @@
 # Elastic GPU Telemetry Pipeline: Design
 
-## Context
-
-Interview assignment. The folder holds only the brief (PDF) and a sample CSV, so this is a greenfield Go project. The result must be a Git repository with source, unit tests, Dockerfiles, Helm charts, a generated OpenAPI spec, a README and a record of AI use.
-
-**What the CSV shows**
-- 2,470 rows: 247 GPUs on 31 hosts, with 10 metrics per GPU.
-- `gpu_id` is only 0-7 and repeats on every host, so **`uuid` is the GPU identifier** in the API.
-- `container`, `pod` and `namespace` are always empty, so they must be optional.
-- At about 1.1 MB, the file exceeds the Kubernetes ConfigMap limit (1 MiB), so it ships inside the streamer image.
-
 ## Problem
 
 An AI cluster's GPUs emit a continuous stream of readings (utilisation, temperature, power, memory). Operators need them stored reliably and queryable per GPU and time window.
@@ -38,10 +28,7 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 - **Broker replication**, so messages survive permanent loss of a broker's disk.
 - **Autoscaling on queue backlog** (for example KEDA) instead of CPU.
 - **Highly available PostgreSQL**, or TimescaleDB / ClickHouse at larger volumes.
-- **Multiple topics and consumer groups**, for example a separate alerting consumer.
 - **Security:** TLS between services, API authentication and rate limits.
-- **Aggregations:** averages, maximums and downsampled history.
-- **Live GPU source** (DCGM exporter) in place of the CSV.
 
 ## High-level architecture
 
@@ -85,12 +72,12 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 - Storage sits behind a Go interface, leaving room for replication.
 
 **Splitting work between streamers**
-- Streamers discover each other through a headless Service and assign each GPU by consistent (rendezvous) hashing. The hash decides which **streamer** sends a GPU; which **broker** receives a batch is decided separately, by rotation. Details: [docs/streamer.md](docs/streamer.md).
+- Streamers discover each other through a headless Service and assign each GPU by consistent (rendezvous) hashing. The hash decides which **streamer** sends a GPU; which **broker** receives a batch is decided separately, by rotation. Details: [docs/streamer.md](streamer.md).
 - **A Deployment is enough; no StatefulSet needed.** Hashing needs only a unique ID per live pod (its IP, from the Downward API) and the current peer list (DNS). Streamers keep no disk state, so a replacement pod can have a new identity. Brokers differ: each must get its own disk back, so they are a StatefulSet.
 - A streamer starts sending once its own IP appears in the peer list. If a DNS lookup fails, it keeps the last known list.
 - `kubectl scale` therefore works without restarts. Until every streamer sees the new peer list (DNS caching can take roughly 30 seconds or more), a GPU may be sent twice or skipped. This is simulated data, and the README will say so.
 
-**Storage** (tables, keys and queries: [docs/database.md](docs/database.md))
+**Storage** (tables, keys and queries: [database.md](database.md))
 - `gpus`: one row per UUID, upserted by collectors.
 - `telemetry`: primary key `(gpu_uuid, ts, metric_name)`, which both removes duplicates and serves the time-ordered query.
 - Invalid messages are logged, counted and acknowledged, so one bad message never blocks the queue.
@@ -101,7 +88,7 @@ Broker replication, exactly-once delivery, global message ordering, authenticati
 - `GET /api/v1/gpus`
 - `GET /api/v1/gpus/{uuid}/telemetry?start_time=&end_time=&limit=&cursor=`
 - Times are RFC 3339. Bad input returns 400, an unknown GPU 404, an unreachable database 503.
-- Both lists are paged so one request cannot exhaust memory; following `next_cursor` returns every entry. Details, errors and settings: [docs/api.md](docs/api.md).
+- Both lists are paged so one request cannot exhaust memory; following `next_cursor` returns every entry. Details, errors and settings: [api.md](api.md).
 - Built with Huma, which generates OpenAPI 3.1 from the Go types, so the spec cannot drift from the code.
 
 ### Behaviour under failure
@@ -162,7 +149,7 @@ data/                                      sample CSV
 deploy/docker/  deploy/helm/  deploy/kind/   Dockerfile, chart, local cluster (docs/deployment.md)
 api/openapi.yaml                           generated spec
 test/system/  test/chart/                end-to-end tests; checks of the chart
-design.md  docs/AI_USAGE.md  README.md  Makefile
+README.md  docs/design.md  docs/AI_USAGE.md  Makefile
 ```
 
 ## Build order
@@ -184,7 +171,7 @@ Each step lands with its unit tests and an `AI_USAGE.md` entry. Commits happen o
 
 - **`make test` / `make coverage`:** unit tests with the race detector, plus a coverage report. Focus on log recovery after a torn write, lease expiry, duplicate handling and inclusive time bounds.
 - **`make openapi`:** regenerates the spec; a check fails if the committed copy is stale.
-- **`make bench`:** measures broker throughput against about 25,000 messages/s (11 MB/s), which is 10 streamers each sending the full file every second.
+- **Throughput:** the target is about 25,000 messages/s (11 MB/s) for one broker, which is 10 streamers each sending the full file every second. Only the broker's disk log is benchmarked so far (`BenchmarkAppend`, about 234,000 messages/s; see [TESTING.md](../TESTING.md#benchmark)). A `make bench` that measures a broker end to end over gRPC was planned and is not built; it is a future goal.
 - **`make kind-up deploy`:** installs the stack on a local cluster. Then:
   1. `GET /api/v1/gpus` returns 247 GPUs.
   2. Telemetry is time-ordered, and the filters include both boundaries.

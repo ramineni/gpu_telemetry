@@ -95,5 +95,3 @@ deploy: kind-load ## Install or upgrade the pipeline in the local cluster (repli
 
 undeploy: ## Remove the pipeline. Its volumes stay until "make kind-down" or kubectl delete pvc
 	helm uninstall $(RELEASE)
-
-# Added in later steps: bench, docker-build, helm-lint, kind-up, deploy.

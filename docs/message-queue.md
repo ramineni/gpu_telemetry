@@ -161,15 +161,15 @@ Each milestone includes its tests and an `AI_USAGE.md` entry. It is reviewed, th
 | 2 | `broker.Queue` | Lease, redelivery and limit tests pass |
 | 3 | Protobuf, gRPC server, `cmd/broker` | The binary starts, serves and shuts down cleanly |
 | 4 | `client` | Failover and redelivery tests pass |
-| 5 | Crash test and benchmark | Results are recorded in `docs/message-queue.md` |
+| 5 | Crash test and benchmark | **Partly done.** The disk-log benchmark is recorded in [TESTING.md](../TESTING.md#benchmark). The `kill -9` crash test and the end-to-end benchmark were not built (future goals) |
 
 ## Verification
 
 - **`make test`:** everything runs with the race detector. Lease timing uses Go's `testing/synctest` fake clock, so tests don't sleep.
 - **`make coverage`:** target of at least 80% for the hand-written queue packages.
 - **Key cases:** torn writes, damaged older segments, lost checkpoints, failed flushes, late acks, wrong `log_id`, full disk, and draining after full.
-- **Crash test:** run 3 real broker processes with streamers and collectors, `kill -9` one repeatedly and restart it. Every successfully published ID must be consumed at least once. This covers process crashes, not power loss.
-- **`make bench`:** target of 25,000 messages/s at 450 bytes on one broker. macOS flushes are slower than on typical Linux servers, so results will state the machine used.
+- **Crash test (planned, not built):** run 3 real broker processes with streamers and collectors, `kill -9` one repeatedly and restart it. Every successfully published ID must be consumed at least once. This covers process crashes, not power loss.
+- **End-to-end benchmark (planned, not built; there is no `make bench`):** target of 25,000 messages/s at 450 bytes on one broker. Only the disk log is benchmarked today (`BenchmarkAppend`). macOS flushes are slower than on typical Linux servers, so results will state the machine used.
 
 ## Future goals for the queue
 

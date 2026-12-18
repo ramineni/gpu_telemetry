@@ -5,7 +5,6 @@
 bin
 coverage
 docs
-design.md
 README.md
 CLAUDE.md
 deploy
