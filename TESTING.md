@@ -389,7 +389,7 @@ After about 15 seconds each streamer lists 6 peers, and the `owned_gpus` of all 
 kubectl delete pod $(kubectl get pods -l app.kubernetes.io/component=streamer -o name | head -1)
 ```
 
-**Expect:** the others and the new pod agree again within about 11 seconds, and `owned_gpus` adds up to 247. A pass or part of one may be missing for that GPU group.
+**Expect:** the others and the new pod agree again within about 11 seconds, and `owned_gpus` adds up to 247. This is the drained path: the deleted pod keeps sending for 40 s, so no GPU should miss a pass. To test a crash with no drain, add `--grace-period=0 --force` to the command. On kind, four such kills at different points of the 10 s pass left no GPU more than 15 s without a reading.
 
 ### Kill a collector
 

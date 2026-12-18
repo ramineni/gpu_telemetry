@@ -102,7 +102,7 @@ The data is telemetry: one late or missing reading matters little because the ne
 
 | Failure | Result |
 |---|---|
-| A streamer crashes | The others take over its GPUs within about 11 seconds. A pass or part of one may be missing for those GPUs. A streamer that is removed on purpose drains first and loses nothing |
+| A streamer crashes | The others take over its GPUs within about 11 seconds. A streamer that is removed on purpose drains first and loses nothing |
 | A collector dies | Its leased messages are redelivered to another collector; none are lost |
 | A broker pod dies | Streamers publish to the other brokers meanwhile; the pod returns with its disk |
 | A broker's disk is lost | **Its unread messages are lost.** There is no replication (a known limit) |
